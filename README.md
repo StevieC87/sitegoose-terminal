@@ -60,6 +60,7 @@ To remove: `./uninstall.sh`
 | Ctrl+Shift+T | New tab (in the current folder) |
 | Ctrl+Shift+W | Close tab |
 | Ctrl+Shift+G | Grid view on/off |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+PgUp / PgDn, Alt+1…9 | Switch tabs |
 | Ctrl+Shift+C / V | Copy / paste |
 | Ctrl + / − / 0 | Zoom in / out / reset |

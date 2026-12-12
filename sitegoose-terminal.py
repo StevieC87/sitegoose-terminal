@@ -1057,6 +1057,10 @@ class App(Gtk.Window):
                 cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
             if k == Gdk.KEY_v and cur:
                 cur.term.paste_clipboard(); return True
+        if mods == ctrl and k == Gdk.KEY_Tab:
+            self.cycle(1); return True  # also keeps GTK's Ctrl+Tab focus move off the terminal
+        if mods == cs and k in (Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Tab):  # Shift+Tab arrives as ISO_Left_Tab
+            self.cycle(-1); return True
         if mods == ctrl:
             if k == Gdk.KEY_Page_Down:
                 self.cycle(1); return True

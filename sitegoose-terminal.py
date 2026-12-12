@@ -512,7 +512,7 @@ class Tab(Gtk.Box):
             add(dot + name, lambda c=hexc: (self.set_color(c), self.app.save_soon()), colours, True)
         add("Colour", lambda: None).set_submenu(colours)
         menu.append(Gtk.SeparatorMenuItem())
-        add("New tab in this folder", lambda: self.app.new_tab(self.cwd()))
+        add("New tab in this folder", lambda: self.app.new_tab(self.cwd(), color=self.color))
         sid = self.session_id()
         b = add("Branch Claude session (copy with full context)", lambda: self.app.branch(self, sid))
         b.set_sensitive(bool(sid))
@@ -868,11 +868,11 @@ class App(Gtk.Window):
                 color = None
             name = t.get("name")
             note = t.get("note")
-            self.new_tab(cwd, name=name[:200] if isinstance(name, str) and name else None,
+            self.new_tab(cwd, inherit=False, name=name[:200] if isinstance(name, str) and name else None,
                          color=color, save=False, note=note[:300] if isinstance(note, str) and note else None,
                          recap=t.get("recap"))
         if not self._tabs:
-            self.new_tab(os.getcwd(), save=False)
+            self.new_tab(os.getcwd(), save=False, inherit=False)
         favs = data.get("favourites")
         self.favourites = [f for f in favs if isinstance(f, str)][:50] if isinstance(favs, list) else []
         agent = data.get("new_tab_agent")
@@ -996,7 +996,11 @@ class App(Gtk.Window):
                 ctx = w.get_style_context()
                 (ctx.add_class if t is self.cur else ctx.remove_class)("active")
 
-    def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None, note=None, recap=None):
+    def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None, note=None, recap=None,
+                inherit=True):
+        """inherit: a tab opened from the current one gets its colour (not restored/favourite tabs)."""
+        if color is None and inherit and self.cur:
+            color = self.cur.color
         if cmd in AGENT_PATHS:  # an AI tool: start it by full path (the shell still sets up node etc.)
             cmd = shlex.quote(AGENT_PATHS[cmd])
         cwd = cwd or (self.cur and self.cur.cwd())
@@ -1056,13 +1060,13 @@ class App(Gtk.Window):
             where = GLib.markup_escape_text(short(f))
             ok = os.path.isdir(f)
             fav = item(f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
-                       lambda f=f: self.new_tab(f, cmd=self.default_agent), sensitive=ok)
+                       lambda f=f: self.new_tab(f, cmd=self.default_agent, inherit=False), sensitive=ok)
             if ok and self.agents:  # choose what to start there: shell, Claude Code, Codex…
                 sub = Gtk.Menu()
                 for label, cmd in [("Shell", None)] + self.agents:
                     star = "  <span alpha='55%'>(+ default)</span>" if cmd == self.default_agent else ""
                     item(GLib.markup_escape_text(f"Open with {label}" if cmd else "Open in a shell") + star,
-                         lambda f=f, cmd=cmd: self.new_tab(f, cmd=cmd), sub)
+                         lambda f=f, cmd=cmd: self.new_tab(f, cmd=cmd, inherit=False), sub)
                 fav.set_submenu(sub)
         if not self.favourites:
             item("<span alpha='55%'>No favourites yet</span>", lambda: None, sensitive=False)

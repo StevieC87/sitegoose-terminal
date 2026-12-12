@@ -8,7 +8,7 @@ Status shows as a label + tint on the tab; your own tab colour (▾ menu) is the
 bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
 saved to ~/.config/sitegoose-terminal/session.json.
 """
-import json, math, os, re, signal, stat, time, uuid
+import glob, json, math, os, re, shlex, shutil, signal, stat, time, uuid
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
@@ -90,6 +90,7 @@ spinner {{ color: #f5a623; }}
 .ct-close:hover, .ct-add:hover {{ background: #33353a; color: #fff; }}
 .ct-add {{ padding: 6px 10px; margin-left: 2px; }}
 .ct-add.on {{ background: #33353a; color: #fff; }}
+.ct-add.ct-split {{ padding: 6px 2px; margin-left: 0; }}
 
 /* grid view: each pane gets a frame; top bar = Claude status, left bar = your colour */
 .ct-grid.on {{ background: #121315; }}
@@ -235,6 +236,26 @@ def show_in_folder(path):
                  None, Gio.DBusCallFlags.NONE, 3000, None, done)
     except Exception:
         Gio.AppInfo.launch_default_for_uri(parent, None)
+
+
+# AI tools a new tab can start with (only installed ones are offered)
+AGENTS = [("Claude Code", "claude"), ("Codex", "codex"), ("Gemini", "gemini"),
+          ("opencode", "opencode"), ("Aider", "aider")]
+
+
+def installed_agents():
+    """Agents found on PATH or in the usual per-user install folders (the app may be started
+    from the launcher, whose PATH lacks ~/.local/bin, nvm and friends)."""
+    home = os.path.expanduser("~")
+    extra = [f"{home}/.local/bin", f"{home}/.npm-global/bin", f"{home}/.bun/bin", f"{home}/.cargo/bin",
+             f"{home}/.opencode/bin", "/usr/local/bin"] + sorted(glob.glob(f"{home}/.nvm/versions/node/*/bin"))
+    path = os.pathsep.join([os.environ.get("PATH", "")] + extra)
+    found = [(name, cmd, shutil.which(cmd, path=path)) for name, cmd in AGENTS]
+    AGENT_PATHS.update({cmd: where for _, cmd, where in found if where})
+    return [(name, cmd) for name, cmd, where in found if where]
+
+
+AGENT_PATHS = {}  # command -> full path, so a tab can start it even if its PATH lacks the folder
 
 
 def status_dir():
@@ -659,6 +680,8 @@ class App(Gtk.Window):
         self.grid_mode = False
         self.scale = 1.0
         self.favourites = []  # folders you open often
+        self.agents = installed_agents()
+        self.default_agent = None  # what + opens: None = plain shell, else a command like "claude"
         self.closing = False  # set while the window is being destroyed
         self.greeted = False  # the goose banner shows once, in the first tab
         self.save_id = 0
@@ -667,10 +690,14 @@ class App(Gtk.Window):
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         self.strip = Gtk.Box(homogeneous=True, hexpand=True)  # tabs share the width equally
-        add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+        self.add_btn = add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
         add.get_style_context().add_class("ct-add")
-        add.set_tooltip_text("New tab (Ctrl+Shift+T)")
-        add.connect("clicked", lambda *_: self.new_tab())
+        add.connect("clicked", lambda *_: self.new_tab(cmd=self.default_agent))
+        self.new_btn = Gtk.Button.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU)
+        self.new_btn.get_style_context().add_class("ct-add")
+        self.new_btn.get_style_context().add_class("ct-split")
+        self.new_btn.set_tooltip_text("New tab with Claude, Codex… / choose what + opens")
+        self.new_btn.connect("clicked", lambda *_: self.new_menu())
         self.fav_btn = Gtk.Button.new_from_icon_name("folder-symbolic", Gtk.IconSize.MENU)
         self.fav_btn.get_style_context().add_class("ct-add")
         self.fav_btn.set_tooltip_text("Favourite folders: open a new tab there")
@@ -689,6 +716,7 @@ class App(Gtk.Window):
             bar.pack_start(img, False, False, 0)
         bar.pack_start(self.strip, True, True, 0)
         bar.pack_start(add, False, False, 0)
+        bar.pack_start(self.new_btn, False, False, 0)
         bar.pack_start(self.fav_btn, False, False, 0)
         bar.pack_start(self.grid_btn, False, False, 0)
         grip = Gtk.Box()  # empty title-bar space: grab here to move the window
@@ -752,6 +780,9 @@ class App(Gtk.Window):
             self.new_tab(os.getcwd(), save=False)
         favs = data.get("favourites")
         self.favourites = [f for f in favs if isinstance(f, str)][:50] if isinstance(favs, list) else []
+        agent = data.get("new_tab_agent")
+        self.default_agent = agent if agent in [c for _, c in self.agents] else None
+        self.mark_add_btn()
         self.grid_mode = bool(data.get("grid"))
         self.mark_grid_btn()
         cur = data.get("current", 0)
@@ -768,6 +799,7 @@ class App(Gtk.Window):
             "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
             "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd()} for t in self._tabs],
             "favourites": self.favourites,
+            "new_tab_agent": self.default_agent,
         }
         try:
             os.makedirs(os.path.dirname(SESSION), exist_ok=True)
@@ -867,6 +899,8 @@ class App(Gtk.Window):
                 (ctx.add_class if t is self.cur else ctx.remove_class)("active")
 
     def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None):
+        if cmd in AGENT_PATHS:  # an AI tool: start it by full path (the shell still sets up node etc.)
+            cmd = shlex.quote(AGENT_PATHS[cmd])
         cwd = cwd or (self.cur and self.cur.cwd())
         if not (cwd and os.path.isdir(cwd)):  # e.g. the folder was deleted: "/x (deleted)"
             cwd = os.path.expanduser("~")
@@ -922,8 +956,15 @@ class App(Gtk.Window):
             name = GLib.markup_escape_text(os.path.basename(f.rstrip("/")) or f)
             where = GLib.markup_escape_text(short(f))
             ok = os.path.isdir(f)
-            item(f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
-                 lambda f=f: self.new_tab(f), sensitive=ok)
+            fav = item(f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
+                       lambda f=f: self.new_tab(f, cmd=self.default_agent), sensitive=ok)
+            if ok and self.agents:  # choose what to start there: shell, Claude Code, Codex…
+                sub = Gtk.Menu()
+                for label, cmd in [("Shell", None)] + self.agents:
+                    star = "  <span alpha='55%'>(+ default)</span>" if cmd == self.default_agent else ""
+                    item(GLib.markup_escape_text(f"Open with {label}" if cmd else "Open in a shell") + star,
+                         lambda f=f, cmd=cmd: self.new_tab(f, cmd=cmd), sub)
+                fav.set_submenu(sub)
         if not self.favourites:
             item("<span alpha='55%'>No favourites yet</span>", lambda: None, sensitive=False)
         menu.append(Gtk.SeparatorMenuItem())
@@ -938,6 +979,47 @@ class App(Gtk.Window):
         menu.show_all()
         menu.attach_to_widget(self.fav_btn, None)
         menu.popup_at_widget(self.fav_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def agent_name(self, cmd):
+        return next((n for n, c in self.agents if c == cmd), "Shell")
+
+    def mark_add_btn(self):
+        what = f"New {self.agent_name(self.default_agent)} tab" if self.default_agent else "New tab"
+        self.add_btn.set_tooltip_text(f"{what} (Ctrl+Shift+T) · ▾ for more")
+
+    def new_menu(self):
+        """New tab with an AI tool already running, and the choice of what + opens."""
+        menu = Gtk.Menu()
+
+        def item(label, fn, parent=menu):
+            it = Gtk.MenuItem(label=label)
+            it.connect("activate", lambda *_: fn())
+            parent.append(it)
+            return it
+
+        item("New shell tab", lambda: self.new_tab())
+        for name, cmd in self.agents:
+            item(f"New {name} tab", lambda cmd=cmd: self.new_tab(cmd=cmd))
+        if not self.agents:
+            item("No AI tools found (Claude Code, Codex, Gemini…)", lambda: None).set_sensitive(False)
+        menu.append(Gtk.SeparatorMenuItem())
+        sub = Gtk.Menu()
+        group = None
+        for name, cmd in [("Shell", None)] + self.agents:
+            radio = Gtk.RadioMenuItem.new_with_label_from_widget(group, name)
+            group = radio
+            radio.set_active(cmd == self.default_agent)
+            radio.connect("toggled", lambda r, cmd=cmd: r.get_active() and self.set_default_agent(cmd))
+            sub.append(radio)
+        item("+ opens", lambda: None).set_submenu(sub)
+        menu.show_all()
+        menu.attach_to_widget(self.new_btn, None)
+        menu.popup_at_widget(self.new_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def set_default_agent(self, cmd):
+        self.default_agent = cmd
+        self.mark_add_btn()
+        self.save_soon()
 
     def add_favourite(self, path):
         if path and os.path.isdir(path) and path not in self.favourites:
@@ -1048,7 +1130,10 @@ class App(Gtk.Window):
                 self.zoom(1.0); return True
         if mods == cs:
             if k == Gdk.KEY_t:
-                self.new_tab(); return True
+                self.new_tab(cmd=self.default_agent); return True
+            if k == Gdk.KEY_a:  # new tab with your AI tool (the + choice, else the first installed)
+                cmd = self.default_agent or (self.agents[0][1] if self.agents else None)
+                self.new_tab(cmd=cmd); return True
             if k == Gdk.KEY_w and cur:
                 cur.close(); return True
             if k == Gdk.KEY_g:

@@ -12,7 +12,8 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 - **A pop-up and a sound** when a tab you're not looking at needs you or finishes
 - **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize
 - **Branch a Claude session:** ▾ → *Branch Claude session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
-- **Favourite folders:** the folder button opens a new tab straight in a project you use often; no more `cd`. New tabs also open in the folder of the tab you're in
+- **Start a tab with your AI already running:** the ▾ next to + opens a new tab with Claude Code, Codex, Gemini… (whichever you have installed), and you can make + do that by default
+- **Favourite folders:** the folder button opens a new tab straight in a project you use often, in a shell or with your AI tool; no more `cd`. New tabs also open in the folder of the tab you're in
 - **Clickable links and paths:** Ctrl+click a URL to open it, a folder to open it, or a file to see it selected in its folder
 - **Your own name and colour per tab**, separate from the status colour (double-click to rename, ▾ for the menu)
 - **Picks up where you left off:** tabs, names, colours, folders, grid and zoom come back on restart
@@ -57,7 +58,8 @@ To remove: `./uninstall.sh`
 
 | Keys | Action |
 |---|---|
-| Ctrl+Shift+T | New tab (in the current folder) |
+| Ctrl+Shift+T | New tab (in the current folder; opens your AI tool if you set + to) |
+| Ctrl+Shift+A | New tab with your AI tool running |
 | Ctrl+Shift+W | Close tab |
 | Ctrl+Shift+G | Grid view on/off |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |

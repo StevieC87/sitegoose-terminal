@@ -11,7 +11,7 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 - **Status on every tab:** a small dot (or the word, when the tab is wide): orange **working…** · blue **needs you** · green **done**
 - **Recap line:** above each terminal, the folder, your last request to Claude and when you sent it, plus a note you can type. Hover a tab to see it too
 - **A pop-up and a sound** when a tab you're not looking at needs you or finishes (either can be turned off in the tab ▾ menu)
-- **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize, and drag a square by its top line onto another to swap them
+- **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize, and drag a square by its top line onto another to swap them; untick ▾ → *Show in grid* to keep a tab out of it
 - **Branch a Claude Code or Codex session:** ▾ → *Branch … session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
 - **Start a tab with your AI already running:** the ▾ next to + opens a new tab with Claude Code, Codex, Gemini… (whichever you have installed), and you can make + do that by default
 - **Favourite folders:** the folder button opens a new tab straight in a project you use often, in a shell or with your AI tool; no more `cd`. New tabs also open in the folder of the tab you're in

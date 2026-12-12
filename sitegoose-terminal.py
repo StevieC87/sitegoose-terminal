@@ -53,11 +53,14 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 
 .ct-tab {{
   background: transparent; color: #8b8e94;
+  border-top: 2px solid transparent;
   border-bottom: 3px solid transparent;
+  border-right: 1px solid #3c3e44;  /* where one tab ends and the next starts */
+  margin-right: 2px;                /* and a gap between the colour bars */
   min-height: 36px;
 }}
 .ct-tab:hover {{ background: #222327; color: #c9ccd1; }}
-.ct-tab.active {{ background: {BG}; color: #e6e6e6; border-bottom-color: #6b6e75; }}
+.ct-tab.active {{ background: #383a40; color: #ffffff; border-top-color: #9a9da3; }}
 .ct-num {{ color: #5f6268; font-size: 10px; }}
 .ct-tab.active .ct-num {{ color: #8b8e94; }}
 
@@ -306,6 +309,7 @@ class Tab(Gtk.Box):
         self.color = None
         self.name = name  # your own name; overrides the terminal title
         self.note = note  # your own reminder for this tab
+        self.in_grid = True  # untick "Show in grid" to keep this tab out of the grid view
         recap = recap if isinstance(recap, dict) else {}
         self.last_prompt = recap.get("prompt") if isinstance(recap.get("prompt"), str) else None
         self.prompt_time = recap.get("time") if isinstance(recap.get("time"), (int, float)) else 0
@@ -549,6 +553,10 @@ class Tab(Gtk.Box):
         b.set_sensitive(bool(sid))
         if not sid:
             b.set_tooltip_text("Start Claude Code or Codex in this tab first (needs the hooks installed)")
+        in_grid = Gtk.CheckMenuItem(label="Show in grid")
+        in_grid.set_active(self.in_grid)
+        in_grid.connect("toggled", lambda c: self.app.set_in_grid(self, c.get_active()))
+        menu.append(in_grid)
         add("Move left", lambda: self.app.move_by(self, -1)).set_sensitive(i > 0)
         add("Move right", lambda: self.app.move_by(self, 1)).set_sensitive(i < n - 1)
         menu.append(Gtk.SeparatorMenuItem())
@@ -908,6 +916,7 @@ class App(Gtk.Window):
         self._tabs = []
         self.cur = None
         self.grid_mode = False
+        self.single = True  # the view shows one tab (grid off, or the current tab is left out of it)
         self.scale = 1.0
         self.favourites = []  # folders you open often
         self.agents = installed_agents()
@@ -1011,6 +1020,7 @@ class App(Gtk.Window):
             self.new_tab(cwd, inherit=False, name=name[:200] if isinstance(name, str) and name else None,
                          color=color, save=False, note=note[:300] if isinstance(note, str) and note else None,
                          recap=t.get("recap"))
+            self._tabs[-1].in_grid = t.get("grid", True) is not False
         if not self._tabs:
             self.new_tab(os.getcwd(), save=False, inherit=False)
         favs = data.get("favourites")
@@ -1035,7 +1045,7 @@ class App(Gtk.Window):
         data = {
             "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
             "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
-            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note,
+            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note, "grid": t.in_grid,
                       "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
             "recap": self.show_recap,
             "notifications": self.notify_on, "sounds": self.sound_on,
@@ -1087,6 +1097,16 @@ class App(Gtk.Window):
         p.connect("size-allocate", first_size)
         return p
 
+    def grid_tabs(self):
+        return [t for t in self._tabs if t.in_grid]
+
+    def set_in_grid(self, tab, on):
+        """A tab left out of the grid opens on its own when you pick it; the others stay in the grid."""
+        tab.in_grid = on
+        if self.grid_mode:
+            self.layout()
+        self.save_soon()
+
     def layout(self):
         for t in self._tabs:
             parent = t.get_parent()
@@ -1096,10 +1116,12 @@ class App(Gtk.Window):
             self.view.remove(c)
             c.destroy()  # old empty Paneds
         ctx = self.view.get_style_context()
-        if self.grid_mode and len(self._tabs) > 1:
+        shown = self.grid_tabs()
+        self.single = not (self.grid_mode and self.cur in shown and len(shown) > 1)
+        if not self.single:
             ctx.add_class("on")
-            cols = math.ceil(math.sqrt(len(self._tabs)))
-            rows = [self._tabs[i:i + cols] for i in range(0, len(self._tabs), cols)]
+            cols = math.ceil(math.sqrt(len(shown)))
+            rows = [shown[i:i + cols] for i in range(0, len(shown), cols)]
             root = self.chain([self.chain(r, Gtk.Orientation.HORIZONTAL) for r in rows],
                               Gtk.Orientation.VERTICAL)
         else:
@@ -1126,8 +1148,8 @@ class App(Gtk.Window):
             return
         changed = tab is not self.cur
         self.cur = tab
-        if changed and not self.grid_mode:
-            self.layout()
+        if changed and (not self.grid_mode or self.single or not tab.in_grid):
+            self.layout()  # in the grid, only a tab left out of it (or coming back from one) needs a new layout
         self.renumber()
         if focus:  # later, unless a double-click has started a rename meanwhile
             GLib.idle_add(lambda: tab.editing or tab.term.grab_focus() or False)

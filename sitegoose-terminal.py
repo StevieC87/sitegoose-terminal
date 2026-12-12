@@ -282,6 +282,14 @@ def spawn_quiet(argv):
         pass
 
 
+def paste_paths(term, uris):
+    """Type dropped or copied files into the terminal as quoted paths."""
+    paths = [Gio.File.new_for_uri(u).get_path() or u for u in uris or []]
+    if paths:
+        term.paste_text(" ".join(shlex.quote(p) for p in paths) + " ")
+        term.grab_focus()
+
+
 class Tab(Gtk.Box):
     def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None, note=None, recap=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
@@ -330,6 +338,11 @@ class Tab(Gtk.Box):
             except Exception:
                 pass
         self.term.connect("button-press-event", self.on_term_click)
+        # drop files on the terminal: their paths are typed in (Claude Code reads PDFs, images etc. from a path)
+        self.term.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
+        self.term.drag_dest_add_uri_targets()
+        self.term.connect("drag-data-received",
+                          lambda w, ctx, x, y, data, info, t: paste_paths(self.term, data.get_uris()))
         self.get_style_context().add_class("ct-pane")
         sb = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
                            adjustment=self.term.get_vadjustment())
@@ -1379,7 +1392,8 @@ class App(Gtk.Window):
         dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
         ok = dlg.add_button(action, Gtk.ResponseType.ACCEPT)
         ok.get_style_context().add_class("destructive-action")
-        dlg.set_default_response(Gtk.ResponseType.CANCEL)  # a stray Enter keeps things running
+        dlg.set_default_response(Gtk.ResponseType.ACCEPT)  # Enter closes; Esc cancels
+        ok.grab_focus()
         answer = dlg.run()
         dlg.destroy()
         return answer == Gtk.ResponseType.ACCEPT
@@ -1551,7 +1565,9 @@ class App(Gtk.Window):
                 cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
             if k == Gdk.KEY_v and cur:
                 clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-                if clip.wait_is_image_available() and not clip.wait_is_text_available():
+                if clip.wait_is_uris_available():  # files copied in Files: paste their paths
+                    paste_paths(cur.term, clip.wait_for_uris())
+                elif clip.wait_is_image_available() and not clip.wait_is_text_available():
                     cur.term.feed_child(b"\x16")  # a screenshot: send Ctrl+V so Claude/Codex reads the image itself
                 else:
                     cur.term.paste_clipboard()

@@ -372,7 +372,7 @@ class Tab(Gtk.Box):
         close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
         close.get_style_context().add_class("ct-close")
         close.set_valign(Gtk.Align.CENTER)
-        close.connect("clicked", lambda *_: self.close())
+        close.connect("clicked", lambda *_: self.request_close())
         inner = Gtk.Box(spacing=8)
         inner.set_margin_start(14)  # EventBox ignores CSS padding
         inner.set_margin_end(4)
@@ -461,7 +461,7 @@ class Tab(Gtk.Box):
             self.dragging = False
             self.app.select(self)
         elif ev.button == 2:
-            self.close()
+            self.request_close()
         elif ev.button == 3:
             self.rpress = True  # menu opens on release, so right-drag can move the window
         return True
@@ -522,7 +522,7 @@ class Tab(Gtk.Box):
         add("Move right", lambda: self.app.move_by(self, 1)).set_sensitive(i < n - 1)
         menu.append(Gtk.SeparatorMenuItem())
         add("Close other tabs", lambda: self.app.close_others(self)).set_sensitive(n > 1)
-        add("Close tab", self.close)
+        add("Close tab", self.request_close)
         menu.append(Gtk.SeparatorMenuItem())
         recap = Gtk.CheckMenuItem(label="Show recap line (last request + note)")
         recap.set_active(self.app.show_recap)
@@ -750,6 +750,30 @@ class Tab(Gtk.Box):
                 pass
             self.pid = None
 
+    def running(self):
+        """Name of the program running in this tab ("Claude Code", "npm"…), or None at a bare prompt."""
+        if not (self.pid and self.foreground()):
+            return None
+        try:
+            pg = os.tcgetpgrp(self.term.get_pty().get_fd())
+            with open(f"/proc/{pg}/cmdline", "rb") as f:
+                args = [os.path.basename(a.decode(errors="replace")) for a in f.read().split(b"\0") if a]
+            for name, cmd in AGENTS:  # agents often run as "node …/claude", so look at every argument
+                if cmd in args[:3]:
+                    return name
+            with open(f"/proc/{pg}/comm") as f:
+                return f.read().strip() or "a program"
+        except Exception:
+            return "a program"
+
+    def request_close(self):
+        """Close from the X, middle-click, menu or Ctrl+Shift+W: ask first if something is running."""
+        what = self.running()
+        if what and not self.app.confirm(f"{what} is still running in “{self.label()}”.",
+                                         "Closing the tab will stop it.", "Close tab"):
+            return
+        self.close()
+
     def close(self):
         self.kill()
         self.app.remove_tab(self)
@@ -829,6 +853,7 @@ class App(Gtk.Window):
         self.rdrag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         self.rdrag.connect("drag-update", self.on_rdrag)
         self.connect("focus-in-event", lambda *_: self.set_urgency_hint(False))
+        self.connect("delete-event", self.on_delete)
         self.connect("destroy", self.on_destroy)
 
         self.restore()
@@ -1141,8 +1166,39 @@ class App(Gtk.Window):
             self.save_soon()
 
     def close_others(self, keep):
-        for t in [t for t in self._tabs if t is not keep]:
-            t.close()
+        others = [t for t in self._tabs if t is not keep]
+        if self.confirm_running(others, "Close them"):
+            for t in others:
+                t.close()
+
+    def confirm_running(self, tabs, action):
+        """One question for several tabs; True if nothing is running or you said yes."""
+        names = [n for n in (t.running() for t in tabs) if n]
+        if not names:
+            return True
+        counts = {}
+        for n in names:
+            counts[n] = counts.get(n, 0) + 1
+        what = ", ".join(f"{n} ×{c}" if c > 1 else n for n, c in counts.items())
+        tabs_word = "tab still has a program" if len(names) == 1 else "tabs still have programs"
+        return self.confirm(f"{len(names)} {tabs_word} running ({what}).",
+                            "Closing will stop them.", action)
+
+    def confirm(self, title, detail, action):
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.NONE, text=title)
+        dlg.format_secondary_text(detail)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        ok = dlg.add_button(action, Gtk.ResponseType.ACCEPT)
+        ok.get_style_context().add_class("destructive-action")
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)  # a stray Enter keeps things running
+        answer = dlg.run()
+        dlg.destroy()
+        return answer == Gtk.ResponseType.ACCEPT
+
+    def on_delete(self, *_):
+        """Window X / Alt+F4: ask if anything is running. (Logout and Ctrl+C don't ask.)"""
+        return not self.confirm_running(self._tabs, "Close window")
 
     def drag_tab_to(self, tab, x_root):
         """Live reorder: put the dragged tab in the slot under the pointer."""
@@ -1244,7 +1300,7 @@ class App(Gtk.Window):
                 cmd = self.default_agent or (self.agents[0][1] if self.agents else None)
                 self.new_tab(cmd=cmd); return True
             if k == Gdk.KEY_w and cur:
-                cur.close(); return True
+                cur.request_close(); return True
             if k == Gdk.KEY_g:
                 self.toggle_grid(); return True
             if k == Gdk.KEY_c and cur:

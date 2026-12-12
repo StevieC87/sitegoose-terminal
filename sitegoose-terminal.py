@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""SiteGoose Terminal: a light GTK terminal whose tabs show what your AI coding agent is doing.
+
+Any program gets working/done from its output (moving = working, quiet = done).
+For exact status, each tab exports SITEGOOSE_TAB_ID and agent hooks (sitegoose-hook.sh)
+write working / waiting / done to $SITEGOOSE_TAB_DIR/<id>; the app polls those files.
+Status shows as a label + tint on the tab; your own tab colour (▾ menu) is the
+bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
+saved to ~/.config/sitegoose-terminal/session.json.
+"""
+import json, math, os, re, signal, time, uuid
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Vte", "2.91")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Pango
+
+STATUS_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "sitegoose-terminal")
+SESSION = os.path.join(GLib.get_user_config_dir(), "sitegoose-terminal", "session.json")
+STATUSES = ("working", "waiting", "done")
+POLL_MS = 400
+AUTOSAVE_MS = 30000
+FONT = "JetBrains Mono 10.5"
+BADGE = {"working": "working…", "waiting": "needs you", "done": "done"}
+NOTIFY = {"waiting": ("needs your input", "message"), "done": ("is done", "complete")}
+
+BG = "#1e1f22"
+FG = "#d4d4d4"
+# black red green yellow blue magenta cyan white, then bright versions
+PALETTE = ["#1e1f22", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
+           "#5c6370", "#ff7b86", "#b5e890", "#ffd58a", "#7cc4ff", "#de95f0", "#6fd3df", "#ffffff"]
+# tab colours you can pick (kept away from the status orange/blue/green)
+TAB_COLORS = [("Red", "#e5484d"), ("Pink", "#e93d82"), ("Purple", "#8e4ec6"),
+              ("Indigo", "#5b5bd6"), ("Cyan", "#00a2c7"), ("Teal", "#12a594"),
+              ("Lime", "#99d52a"), ("Yellow", "#ffe629"), ("Brown", "#ad7f58"),
+              ("White", "#eeeeee")]
+
+CSS = f"""
+window, headerbar {{ background: {BG}; }}
+headerbar {{
+  min-height: 0; padding: 0 4px 0 0; border: none; box-shadow: none;
+  background: #17181a;
+}}
+headerbar button.titlebutton {{ color: #9a9da3; padding: 0 6px; min-height: 0; }}
+headerbar button.titlebutton:hover {{ color: #fff; background: #2b2d31; }}
+vte-terminal {{ padding: 8px 12px; }}
+scrollbar, scrollbar trough {{ background: {BG}; border: none; }}
+scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
+
+.ct-tab {{
+  background: transparent; color: #8b8e94;
+  border-bottom: 3px solid transparent;
+  min-height: 36px;
+}}
+.ct-tab:hover {{ background: #222327; color: #c9ccd1; }}
+.ct-tab.active {{ background: {BG}; color: #e6e6e6; border-bottom-color: #6b6e75; }}
+.ct-num {{ color: #5f6268; font-size: 10px; }}
+.ct-tab.active .ct-num {{ color: #8b8e94; }}
+
+.ct-tab.ct-working {{ border-bottom-color: #f5a623; background: alpha(#f5a623, 0.13); }}
+.ct-tab.ct-waiting {{ border-bottom-color: #3b8beb; background: alpha(#3b8beb, 0.18); }}
+.ct-tab.ct-done    {{ border-bottom-color: #2ecc71; background: alpha(#2ecc71, 0.15); }}
+.ct-tab.active.ct-working {{ border-bottom-color: #f5a623; background: alpha(#f5a623, 0.22); color: #fff; }}
+.ct-tab.active.ct-waiting {{ border-bottom-color: #3b8beb; background: alpha(#3b8beb, 0.28); color: #fff; }}
+.ct-tab.active.ct-done    {{ border-bottom-color: #2ecc71; background: alpha(#2ecc71, 0.24); color: #fff; }}
+
+.ct-badge {{ font-size: 10px; font-weight: bold; padding: 1px 7px; border-radius: 9px; }}
+.ct-badge.b-working {{ background: #f5a623; color: #1a1a1a; }}
+.ct-badge.b-waiting {{ background: #3b8beb; color: #ffffff; }}
+.ct-badge.b-done    {{ background: #2ecc71; color: #1a1a1a; }}
+spinner {{ color: #f5a623; }}
+
+.ct-more {{
+  background: none; border: none; box-shadow: none; color: #6b6e75;
+  min-height: 0; min-width: 0; padding: 2px; border-radius: 4px; opacity: 0.6;
+}}
+.ct-tab:hover .ct-more, .ct-tab.active .ct-more {{ opacity: 1; }}
+.ct-more:hover {{ background: #33353a; color: #fff; }}
+.ct-edit {{ background: #2b2d31; color: #fff; border: none; box-shadow: none;
+  min-height: 0; padding: 2px 6px; border-radius: 4px; }}
+
+.ct-close, .ct-add {{
+  background: none; border: none; box-shadow: none; color: #6b6e75;
+  min-height: 0; min-width: 0; padding: 4px; border-radius: 4px;
+}}
+.ct-close {{ opacity: 0; }}
+.ct-tab:hover .ct-close, .ct-tab.active .ct-close {{ opacity: 1; }}
+.ct-close:hover, .ct-add:hover {{ background: #33353a; color: #fff; }}
+.ct-add {{ padding: 6px 10px; margin-left: 2px; }}
+.ct-add.on {{ background: #33353a; color: #fff; }}
+
+/* grid view: each pane gets a frame; top bar = Claude status, left bar = your colour */
+.ct-grid.on {{ background: #121315; }}
+.ct-grid.on paned > separator {{ background: #121315; min-width: 5px; min-height: 5px; }}
+.ct-grid.on paned > separator:hover {{ background: #3a3c41; }}
+.ct-grid.on .ct-pane {{ border: 1px solid #2b2d31; border-top: 3px solid #2b2d31; }}
+.ct-grid.on .ct-pane.active {{ border-color: #6b6e75; }}
+.ct-grid.on .ct-pane.ct-working {{ border-top-color: #f5a623; }}
+.ct-grid.on .ct-pane.ct-waiting {{ border-top-color: #3b8beb; }}
+.ct-grid.on .ct-pane.ct-done    {{ border-top-color: #2ecc71; }}
+""".encode()
+
+
+# markers a parent Claude Code session leaves behind; a tab is a fresh terminal, not its child
+INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID",
+             "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED",
+             "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT", "AI_AGENT",
+             "IMPECCABLE_SESSION_ID"}
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOGO = os.path.join(HERE, "goose.png")
+_W, _O, _B, _D, _R = "\x1b[97m", "\x1b[38;5;214m", "\x1b[1m", "\x1b[2m", "\x1b[0m"
+_TEXT = {6: f"{_B}{_W}S I T E G O O S E", 7: f"{_B}{_O}T E R M I N A L",
+         9: f"{_D}free from sitegoose.com", 10: f"{_D}Ctrl+Shift+T tab · Ctrl+Shift+G grid"}
+
+
+def goose_art(cols=34, rows=17):
+    """The logo as coloured ASCII: each character's density follows how much goose is in that spot."""
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file(LOGO)
+    except Exception:
+        return []
+    w, h, n, stride, px = (pb.get_width(), pb.get_height(), pb.get_n_channels(),
+                           pb.get_rowstride(), pb.get_pixels())
+    bg, navy, orange, white = px[0:3], (18, 39, 64), (247, 148, 29), (255, 255, 255)
+    classes = (bg, navy, orange, white)
+    ramp = " .:-=+*#%@"
+    lines = []
+    for r in range(rows):
+        row = []
+        for c in range(cols):
+            count = [0, 0, 0, 0]
+            for y in range(r * h // rows, (r + 1) * h // rows, 2):
+                for x in range(c * w // cols, (c + 1) * w // cols, 2):
+                    i = y * stride + x * n
+                    p = px[i:i + 3]
+                    count[min(range(4), key=lambda k: sum((p[j] - classes[k][j]) ** 2 for j in range(3)))] += 1
+            total = sum(count) or 1
+            if count[3] / total > 0.06:
+                row.append("\x1b[1;97mo")  # the eye
+            elif count[2] / total > 0.2:
+                row.append("\x1b[38;5;214m" + ramp[max(5, min(9, int(count[2] / total * 10)))])
+            elif count[1] / total > 0.08:
+                row.append("\x1b[38;2;95;140;195m" + ramp[max(1, min(9, int(count[1] / total * 10)))])
+            else:
+                row.append(" ")
+            row.append("\x1b[0m")
+        lines.append("".join(row).rstrip())
+    return lines
+
+
+def banner():
+    """The goose greeting shown in the first tab at start-up."""
+    out = ["\r\n"]
+    for i, g in enumerate(goose_art()):
+        out.append(f"  {g}    {_TEXT.get(i, '')}{_R}\r\n")
+    return "".join(out + ["\r\n"]).encode()
+
+
+def logo_pixbuf(size):
+    """The goose, with rounded corners, for the title bar."""
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_size(LOGO, size, size).add_alpha(False, 0, 0, 0)
+        w, h, stride = pb.get_width(), pb.get_height(), pb.get_rowstride()
+        px = bytearray(pb.get_pixels())
+        r = size * 0.25
+        for y in range(h):
+            for x in range(w):
+                # distance outside the rounded corner -> transparent (1px soft edge)
+                cx = min(max(x + 0.5, r), w - r)
+                cy = min(max(y + 0.5, r), h - r)
+                d = math.hypot(x + 0.5 - cx, y + 0.5 - cy) - r
+                if d > -1:
+                    i = y * stride + x * 4 + 3
+                    px[i] = int(px[i] * max(0.0, min(1.0, -d)))
+        return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(px)), GdkPixbuf.Colorspace.RGB,
+                                               True, 8, w, h, stride)
+    except Exception:
+        return None
+
+
+def rgba(s):
+    c = Gdk.RGBA()
+    c.parse(s)
+    return c
+
+
+def spawn_quiet(argv):
+    """Run a helper (notify-send, sound) without blocking; GLib reaps it."""
+    try:
+        GLib.spawn_async(argv, flags=GLib.SpawnFlags.SEARCH_PATH
+                         | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
+                         | GLib.SpawnFlags.STDERR_TO_DEV_NULL)
+    except Exception:
+        pass
+
+
+class Tab(Gtk.Box):
+    def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None):
+        super().__init__()
+        self.app = app
+        self.id = uuid.uuid4().hex[:12]
+        self.status_file = os.path.join(STATUS_DIR, self.id)
+        self.status = None
+        self.mtime = 0
+        self.file_status = None
+        self.gen = None  # status from output detection
+        self.busy_since = None
+        self.worked = 0
+        self.last_in = self.last_out = 0.0
+        self.pid = None
+        self.color = None
+        self.name = name  # your own name; overrides the terminal title
+        self.auto_title = "shell"
+        self.num_text = ""
+        self.color_css = Gtk.CssProvider()
+
+        self.term = Vte.Terminal()
+        self.term.set_scrollback_lines(10000)
+        self.term.set_font(Pango.FontDescription(FONT))
+        self.term.set_font_scale(app.scale)
+        self.term.set_colors(rgba(FG), rgba(BG), [rgba(c) for c in PALETTE])
+        self.term.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
+        self.term.set_mouse_autohide(True)
+        self.term.connect("child-exited", lambda *_: self.close())
+        self.term.connect("window-title-changed", self.on_title)
+        self.term.connect("focus-in-event", lambda *_: self.app.select(self, focus=False))
+        self.term.connect("commit", self.on_input)
+        self.term.connect("contents-changed", self.on_output)
+        self.get_style_context().add_class("ct-pane")
+        sb = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
+                           adjustment=self.term.get_vadjustment())
+        self.pack_start(self.term, True, True, 0)
+        self.pack_start(sb, False, False, 0)
+
+        # the tab button in the title bar
+        self.num = Gtk.Label()
+        self.num.get_style_context().add_class("ct-num")
+        self.title = Gtk.Label(label=name or "shell", xalign=0)
+        self.title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.title.set_width_chars(4)
+        self.title.set_hexpand(True)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        close.get_style_context().add_class("ct-close")
+        close.set_valign(Gtk.Align.CENTER)
+        close.connect("clicked", lambda *_: self.close())
+        inner = Gtk.Box(spacing=8)
+        inner.set_margin_start(14)  # EventBox ignores CSS padding
+        inner.set_margin_end(4)
+        inner.pack_start(self.num, False, False, 0)
+        self.editing = False
+        self.edit = Gtk.Entry(has_frame=False, width_chars=4, hexpand=True)
+        self.edit.get_style_context().add_class("ct-edit")
+        self.edit.connect("activate", lambda *_: self.finish_rename(True))
+        self.edit.connect("key-press-event", self.on_edit_key)
+        self.edit.connect("focus-out-event", lambda *_: self.finish_rename(True))
+        self.title_stack = Gtk.Stack(hexpand=True)
+        self.title_stack.add_named(self.title, "label")
+        self.title_stack.add_named(self.edit, "edit")
+        inner.pack_start(self.title_stack, True, True, 0)
+        # status you can read: spinner + word, only while Claude has a status
+        self.spinner = Gtk.Spinner()
+        self.badge = Gtk.Label()
+        self.badge.get_style_context().add_class("ct-badge")
+        self.badge_box = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+        self.badge_box.pack_start(self.spinner, False, False, 0)
+        self.badge_box.pack_start(self.badge, False, False, 0)
+        self.badge_box.set_no_show_all(True)
+        inner.pack_start(self.badge_box, False, False, 0)
+        self.more = Gtk.Button.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU)
+        self.more.get_style_context().add_class("ct-more")
+        self.more.set_valign(Gtk.Align.CENTER)
+        self.more.set_tooltip_text("Tab options")
+        self.more.connect("clicked", lambda *_: self.menu())
+        inner.pack_start(self.more, False, False, 0)
+        inner.pack_start(close, False, False, 0)
+        self.button = Gtk.EventBox()
+        self.button.add(inner)
+        self.button.get_style_context().add_class("ct-tab")
+        self.button.set_tooltip_text("Double-click to rename · ▾ or right-click for options · drag to move")
+        # drag: reorders tabs, or moves the window when it's the only tab
+        self.press = None
+        self.dragging = False
+        self.rpress = False
+        self.button.add_events(Gdk.EventMask.BUTTON_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        self.button.connect("button-press-event", self.on_click)
+        self.button.connect("motion-notify-event", self.on_motion)
+        self.button.connect("button-release-event", self.on_release)
+        self.button.show_all()
+        for w in (self.button, self):
+            w.get_style_context().add_provider(
+                self.color_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self.set_color(color)
+
+        shell = os.environ.get("SHELL") or "/bin/bash"
+        for k in INHERITED:  # VTE adds env on top of ours, so drop them from our own
+            os.environ.pop(k, None)
+        env = [f"{k}={v}" for k, v in os.environ.items()
+               if k not in ("SITEGOOSE_TAB_ID", "SITEGOOSE_TAB_DIR") and k not in INHERITED]
+        env += [f"SITEGOOSE_TAB_ID={self.id}", f"SITEGOOSE_TAB_DIR={STATUS_DIR}",
+                "TERM=xterm-256color", "COLORTERM=truecolor"]
+        if greet:
+            self.term.feed(banner())
+        # with cmd: run it in an interactive shell, then stay in that shell when it ends
+        argv = [shell, "-ic", f'{cmd}; exec "{shell}"'] if cmd else [shell]
+        self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env,
+                              GLib.SpawnFlags.DEFAULT, None, None, -1, None,
+                              self.on_spawned)
+
+    def on_spawned(self, term, pid, error):
+        if error or pid == -1:
+            self.close()
+        else:
+            self.pid = pid
+
+    def on_click(self, w, ev):
+        if ev.button == 1 and ev.type == Gdk.EventType._2BUTTON_PRESS:
+            self.rename()
+        elif ev.button == 1:
+            self.press = (ev.x_root, ev.y_root)
+            self.dragging = False
+            self.app.select(self)
+        elif ev.button == 2:
+            self.close()
+        elif ev.button == 3:
+            self.rpress = True  # menu opens on release, so right-drag can move the window
+        return True
+
+    def on_motion(self, w, ev):
+        if not self.press:
+            return False
+        px, py = self.press
+        if not self.dragging:
+            if abs(ev.x_root - px) < 8 and abs(ev.y_root - py) < 8:
+                return True
+            self.dragging = True
+            if len(self.app.tabs()) == 1:
+                self.press = None
+                self.app.begin_move_drag(1, int(ev.x_root), int(ev.y_root), ev.time)
+                return True
+        self.app.drag_tab_to(self, ev.x_root)
+        return True
+
+    def on_release(self, w, ev):
+        if ev.button == 3 and self.rpress:
+            self.rpress = False
+            self.menu(ev)
+            return True
+        if self.dragging:
+            self.app.save_soon()
+        self.press = None
+        self.dragging = False
+        return False
+
+    def menu(self, ev=None):
+        menu = Gtk.Menu()
+
+        def add(label, fn, parent=menu, markup=False):
+            item = Gtk.MenuItem()
+            lbl = Gtk.Label(xalign=0)
+            (lbl.set_markup if markup else lbl.set_text)(label)
+            item.add(lbl)
+            item.connect("activate", lambda *_: fn())
+            parent.append(item)
+            return item
+
+        n, i = len(self.app.tabs()), self.app.tabs().index(self)
+        add("Rename", self.rename)
+        colours = Gtk.Menu()
+        for name, hexc in TAB_COLORS + [("No colour", None)]:
+            dot = f'<span foreground="{hexc}">●</span>  ' if hexc else "○  "
+            add(dot + name, lambda c=hexc: (self.set_color(c), self.app.save_soon()), colours, True)
+        add("Colour", lambda: None).set_submenu(colours)
+        menu.append(Gtk.SeparatorMenuItem())
+        add("New tab in this folder", lambda: self.app.new_tab(self.cwd()))
+        sid = self.session_id()
+        b = add("Branch Claude session (copy with full context)", lambda: self.app.branch(self, sid))
+        b.set_sensitive(bool(sid))
+        if not sid:
+            b.set_tooltip_text("Start Claude in this tab first (needs the hooks installed)")
+        add("Move left", lambda: self.app.move_by(self, -1)).set_sensitive(i > 0)
+        add("Move right", lambda: self.app.move_by(self, 1)).set_sensitive(i < n - 1)
+        menu.append(Gtk.SeparatorMenuItem())
+        add("Close other tabs", lambda: self.app.close_others(self)).set_sensitive(n > 1)
+        add("Close tab", self.close)
+        menu.show_all()
+        menu.attach_to_widget(self.button, None)
+        if ev:
+            menu.popup_at_pointer(ev)
+        else:
+            menu.popup_at_widget(self.more, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def rename(self):
+        """Edit the name right in the tab: Enter saves, Esc cancels, empty = automatic."""
+        self.editing = True
+        self.edit.set_text(self.name or self.auto_title)
+        self.title_stack.set_visible_child_name("edit")
+        self.edit.grab_focus()
+        self.edit.select_region(0, -1)
+
+    def finish_rename(self, commit):
+        if not self.editing:
+            return
+        self.editing = False
+        if commit:
+            text = self.edit.get_text().strip()
+            self.name = text if text and text != self.auto_title else None
+            self.title.set_text(self.label())
+            self.app.save_soon()
+        self.title_stack.set_visible_child_name("label")
+        if self.app.current() is self:
+            self.term.grab_focus()
+
+    def on_edit_key(self, w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.finish_rename(False)
+            return True
+        return False
+
+    def set_color(self, hexc):
+        self.color = hexc
+        css = (f".ct-tab {{ border-bottom-color: {hexc}; }}"
+               f" .ct-grid.on .ct-pane {{ border-left: 4px solid {hexc}; }}" if hexc else "")
+        self.color_css.load_from_data(css.encode())
+        self.set_num(self.num_text)
+
+    def set_num(self, text):
+        self.num_text = text
+        if self.color:
+            self.num.set_markup(f'<span foreground="{self.color}" weight="bold">{text}</span>')
+        else:
+            self.num.set_text(text)
+
+    def label(self):
+        return self.name or self.auto_title
+
+    def cwd(self):
+        try:
+            return os.readlink(f"/proc/{self.pid}/cwd")
+        except Exception:
+            return None
+
+    def on_title(self, term):
+        t = term.get_window_title()
+        if t:
+            self.auto_title = t
+            if not self.name:
+                self.title.set_text(t)
+
+    def set_status(self, status):
+        if status:
+            self.badge.set_text(BADGE[status])
+            self.badge_box.show()
+            self.badge.show()
+        else:
+            self.badge_box.hide()
+        self.spinner.set_visible(status == "working")
+        (self.spinner.start if status == "working" else self.spinner.stop)()
+        for w in (self.badge, ):
+            ctx = w.get_style_context()
+            for s in STATUSES:
+                ctx.remove_class("b-" + s)
+            if status:
+                ctx.add_class("b-" + status)
+        for w in (self.button, self):
+            ctx = w.get_style_context()
+            for s in STATUSES:
+                ctx.remove_class("ct-" + s)
+            if status:
+                ctx.add_class("ct-" + status)
+
+    def on_input(self, *_):
+        self.last_in = time.monotonic()
+        if self.gen == "done":
+            self.gen = None  # you've typed since; the green "done" has been seen
+
+    def on_output(self, *_):
+        now = time.monotonic()
+        if now - self.last_in > 0.7:  # ignore the echo of your own typing
+            self.last_out = now
+
+    def foreground(self):
+        """True while a program (not the bare shell) is running in this tab."""
+        try:
+            return os.tcgetpgrp(self.term.get_pty().get_fd()) != self.pid
+        except Exception:
+            return False
+
+    def detect(self):
+        """Works for any tool: busy while a program's output keeps moving, done when it stops."""
+        now = time.monotonic()
+        fg = self.pid and self.foreground()
+        active = now - self.last_out < 1.5
+        if fg and active:
+            if self.busy_since is None:
+                self.busy_since = now
+            if now - self.busy_since >= 1.0:  # short bursts (ls, a redraw) don't count
+                self.gen = "working"
+        else:
+            if self.gen == "working":
+                worked = now - (self.busy_since or now)
+                self.gen = "done" if fg or worked >= 3 else None
+                self.worked = worked
+            self.busy_since = None
+
+    def read_file(self):
+        """Status written by a tool's hook; None if there is no file."""
+        try:
+            st = os.stat(self.status_file)
+            if st.st_mtime_ns != self.mtime:
+                self.mtime = st.st_mtime_ns
+                with open(self.status_file) as f:
+                    self.file_status = f.read(32).strip() or None
+                if self.file_status == "turn-done":  # one-off "finished" event (Codex)
+                    self.gen, self.busy_since, self.worked = "done", None, 99
+        except FileNotFoundError:
+            self.file_status, self.mtime = None, 0
+        except Exception:
+            pass
+        return self.file_status if self.file_status in STATUSES else None
+
+    def poll(self):
+        self.detect()
+        status = self.read_file() or self.gen  # a full hook (Claude) wins over detection
+        if status != self.status:
+            self.status = status
+            self.set_status(status)
+            # detected "done" only pings after real work, not after every short command
+            if status == "waiting" or (status == "done" and (self.file_status == "done" or self.worked >= 5)):
+                self.app.notify(self, status)
+
+    def session_id(self):
+        """The Claude session running in this tab, as recorded by the hook."""
+        try:
+            with open(self.status_file + ".session") as f:
+                sid = f.read(100).strip()
+            return sid if re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid) else None
+        except Exception:
+            return None
+
+    def kill(self):
+        for path in (self.status_file, self.status_file + ".session"):
+            try:
+                os.unlink(path)
+            except Exception:
+                pass
+        if self.pid:
+            try:
+                os.kill(self.pid, signal.SIGHUP)
+            except Exception:
+                pass
+            self.pid = None
+
+    def close(self):
+        self.kill()
+        self.app.remove_tab(self)
+
+
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="SiteGoose Terminal")
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        try:
+            self.set_icon_from_file(LOGO)
+        except Exception:
+            pass
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._tabs = []
+        self.cur = None
+        self.grid_mode = False
+        self.scale = 1.0
+        self.closing = False  # set while the window is being destroyed
+        self.greeted = False  # the goose banner shows once, in the first tab
+        self.save_id = 0
+
+        # tabs live in the title bar, like Tabby
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        self.strip = Gtk.Box(homogeneous=True, hexpand=True)  # tabs share the width equally
+        add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+        add.get_style_context().add_class("ct-add")
+        add.set_tooltip_text("New tab (Ctrl+Shift+T)")
+        add.connect("clicked", lambda *_: self.new_tab())
+        self.grid_btn = Gtk.Button.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.MENU)
+        self.grid_btn.get_style_context().add_class("ct-add")
+        self.grid_btn.set_tooltip_text("Show all tabs side by side (Ctrl+Shift+G)")
+        self.grid_btn.connect("clicked", lambda *_: self.toggle_grid())
+        bar = Gtk.Box(hexpand=True)
+        logo = logo_pixbuf(20)
+        if logo:
+            img = Gtk.Image.new_from_pixbuf(logo)
+            img.set_margin_start(10)
+            img.set_margin_end(8)
+            img.set_tooltip_text("SiteGoose Terminal · sitegoose.com")
+            bar.pack_start(img, False, False, 0)
+        bar.pack_start(self.strip, True, True, 0)
+        bar.pack_start(add, False, False, 0)
+        bar.pack_start(self.grid_btn, False, False, 0)
+        grip = Gtk.Box()  # empty title-bar space: grab here to move the window
+        grip.set_size_request(48, -1)
+        bar.pack_start(grip, False, False, 0)
+        header.set_custom_title(bar)
+        self.set_titlebar(header)
+
+        # one tab at a time, or all tabs in resizable panes
+        self.view = Gtk.Box()
+        self.view.get_style_context().add_class("ct-grid")
+        self.add(self.view)
+        self.connect("key-press-event", self.on_key)
+        # right-click + drag anywhere moves the window; a plain right-click still gets through
+        self.rdrag = Gtk.GestureDrag.new(self)
+        self.rdrag.set_button(3)
+        self.rdrag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self.rdrag.connect("drag-update", self.on_rdrag)
+        self.connect("focus-in-event", lambda *_: self.set_urgency_hint(False))
+        self.connect("destroy", self.on_destroy)
+
+        self.restore()
+        self.show_all()
+        GLib.timeout_add(POLL_MS, self.poll)
+        GLib.timeout_add(AUTOSAVE_MS, self.autosave)
+
+    # ---- session ----
+
+    def restore(self):
+        data = {}
+        try:
+            with open(SESSION) as f:
+                data = json.load(f)
+        except Exception:
+            pass  # no session yet, or a broken file: start fresh
+        w, h = data.get("size") or (1100, 700)
+        self.set_default_size(int(w), int(h))
+        try:
+            self.scale = min(3.0, max(0.5, float(data.get("scale", 1.0))))
+        except Exception:
+            pass
+        for t in data.get("tabs") or []:
+            cwd = t.get("cwd")
+            if not (isinstance(cwd, str) and os.path.isdir(cwd)):
+                cwd = os.path.expanduser("~")
+            color = t.get("color")
+            if color not in [c for _, c in TAB_COLORS]:
+                color = None
+            self.new_tab(cwd, name=t.get("name") or None, color=color, save=False)
+        if not self._tabs:
+            self.new_tab(os.getcwd(), save=False)
+        self.grid_mode = bool(data.get("grid"))
+        self.mark_grid_btn()
+        cur = data.get("current", 0)
+        if isinstance(cur, int) and 0 <= cur < len(self._tabs):
+            self.cur = self._tabs[cur]
+        self.layout()
+        self.select(self.cur)
+
+    def save(self):
+        self.save_id = 0
+        w, h = self.get_size()
+        data = {
+            "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
+            "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
+            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd()} for t in self._tabs],
+        }
+        try:
+            os.makedirs(os.path.dirname(SESSION), exist_ok=True)
+            tmp = SESSION + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=1)
+            os.replace(tmp, SESSION)
+        except Exception:
+            pass
+        return False
+
+    def save_soon(self):
+        if not self.closing and not self.save_id:
+            self.save_id = GLib.timeout_add(1000, self.save)
+
+    def autosave(self):
+        if self.closing:
+            return False
+        self.save()  # catches folder changes
+        return True
+
+    # ---- layout ----
+
+    def tabs(self):
+        return list(self._tabs)
+
+    def current(self):
+        return self.cur
+
+    def chain(self, widgets, orient):
+        """Nest widgets in Paneds so each gets an equal, draggable share."""
+        if len(widgets) == 1:
+            return widgets[0]
+        p = Gtk.Paned(orientation=orient)
+        p.pack1(widgets[0], True, False)
+        p.pack2(self.chain(widgets[1:], orient), True, False)
+        n = len(widgets)
+
+        def first_size(p, alloc):
+            if not getattr(p, "ct_sized", False):
+                p.ct_sized = True
+                size = alloc.width if orient == Gtk.Orientation.HORIZONTAL else alloc.height
+                p.set_position(size // n)
+        p.connect("size-allocate", first_size)
+        return p
+
+    def layout(self):
+        for t in self._tabs:
+            parent = t.get_parent()
+            if parent:
+                parent.remove(t)
+        for c in self.view.get_children():
+            self.view.remove(c)
+            c.destroy()  # old empty Paneds
+        ctx = self.view.get_style_context()
+        if self.grid_mode and len(self._tabs) > 1:
+            ctx.add_class("on")
+            cols = math.ceil(math.sqrt(len(self._tabs)))
+            rows = [self._tabs[i:i + cols] for i in range(0, len(self._tabs), cols)]
+            root = self.chain([self.chain(r, Gtk.Orientation.HORIZONTAL) for r in rows],
+                              Gtk.Orientation.VERTICAL)
+        else:
+            ctx.remove_class("on")
+            root = self.cur
+        if root:
+            self.view.pack_start(root, True, True, 0)
+        self.view.show_all()
+
+    def mark_grid_btn(self):
+        ctx = self.grid_btn.get_style_context()
+        (ctx.add_class if self.grid_mode else ctx.remove_class)("on")
+
+    def toggle_grid(self):
+        self.grid_mode = not self.grid_mode
+        self.mark_grid_btn()
+        self.layout()
+        if self.cur:
+            self.cur.term.grab_focus()
+        self.save_soon()
+
+    def select(self, tab, focus=True):
+        if self.closing or tab not in self._tabs:
+            return
+        changed = tab is not self.cur
+        self.cur = tab
+        if changed and not self.grid_mode:
+            self.layout()
+        self.renumber()
+        if focus:  # later, unless a double-click has started a rename meanwhile
+            GLib.idle_add(lambda: tab.editing or tab.term.grab_focus() or False)
+
+    def renumber(self):
+        for i, t in enumerate(self._tabs):
+            t.set_num(str(i + 1))
+            for w in (t.button, t):
+                ctx = w.get_style_context()
+                (ctx.add_class if t is self.cur else ctx.remove_class)("active")
+
+    def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None):
+        cwd = cwd or (self.cur and self.cur.cwd()) or os.path.expanduser("~")
+        tab = Tab(self, cwd, name, color, greet=not self.greeted, cmd=cmd)
+        self.greeted = True
+        tab.show_all()
+        self.strip.pack_start(tab.button, True, True, 0)
+        self._tabs.append(tab)
+        self.cur = tab
+        if save:
+            self.layout()
+            self.select(tab)
+            self.save_soon()
+
+    def move_by(self, tab, step):
+        i = self._tabs.index(tab) + step
+        if 0 <= i < len(self._tabs):
+            self._tabs.remove(tab)
+            self._tabs.insert(i, tab)
+            self.strip.reorder_child(tab.button, i)
+            if self.grid_mode:
+                self.layout()
+            self.renumber()
+            self.save_soon()
+
+    def branch(self, tab, sid):
+        """New tab with a fork of this tab's Claude session: same context, separate future."""
+        if not sid:
+            return
+        base = re.sub(r"^\W+", "", tab.label()) or "claude"  # drop Claude's spinner glyph
+        self.new_tab(tab.cwd(), name=f"{base} (branch)"[:60], color=tab.color,
+                     cmd=f"claude --resume {sid} --fork-session")
+
+    def close_others(self, keep):
+        for t in [t for t in self._tabs if t is not keep]:
+            t.close()
+
+    def drag_tab_to(self, tab, x_root):
+        """Live reorder: put the dragged tab in the slot under the pointer."""
+        try:
+            _, ox, _ = self.strip.get_window().get_origin()
+            a = self.strip.get_allocation()
+            slot = int((x_root - ox - a.x) // max(1, a.width / len(self._tabs)))
+        except Exception:
+            return
+        slot = min(max(slot, 0), len(self._tabs) - 1)
+        if self._tabs.index(tab) == slot:
+            return
+        self._tabs.remove(tab)
+        self._tabs.insert(slot, tab)
+        self.strip.reorder_child(tab.button, slot)
+        if self.grid_mode:
+            self.layout()
+        self.renumber()
+
+    def remove_tab(self, tab):
+        if self.closing or tab not in self._tabs:
+            return
+        i = self._tabs.index(tab)
+        self._tabs.remove(tab)
+        self.strip.remove(tab.button)
+        if not self._tabs:
+            self.destroy()
+            return
+        if tab is self.cur:
+            self.cur = self._tabs[min(i, len(self._tabs) - 1)]
+        self.layout()
+        self.select(self.cur)
+        self.save_soon()
+
+    def on_rdrag(self, g, dx, dy):
+        if abs(dx) < 8 and abs(dy) < 8:
+            return
+        ev = g.get_last_event(g.get_current_sequence())
+        g.set_state(Gtk.EventSequenceState.CLAIMED)
+        for t in self._tabs:
+            t.rpress = False
+        if ev:
+            ok, xr, yr = ev.get_root_coords()
+            self.begin_move_drag(3, int(xr), int(yr), ev.get_time())
+
+    # ---- status ----
+
+    def poll(self):
+        if self.closing:
+            return False
+        for t in self._tabs:
+            t.poll()
+        return True
+
+    def notify(self, tab, status):
+        visible = tab is self.cur or self.grid_mode
+        if self.is_active() and visible:
+            return  # you're already looking at it
+        text, sound = NOTIFY[status]
+        n = self._tabs.index(tab) + 1
+        spawn_quiet(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
+                     f"Tab {n}: {tab.label()}", f"Claude {text}"])
+        spawn_quiet(["canberra-gtk-play", "-i", sound])
+        self.set_urgency_hint(True)
+
+    # ---- keys ----
+
+    def zoom(self, scale):
+        self.scale = round(min(3.0, max(0.5, scale)), 2)
+        for t in self._tabs:
+            t.term.set_font_scale(self.scale)
+        self.save_soon()
+
+    def cycle(self, step):
+        i = self._tabs.index(self.cur)
+        self.select(self._tabs[(i + step) % len(self._tabs)])
+
+    def on_key(self, w, ev):
+        mods = ev.state & Gtk.accelerator_get_default_mod_mask()
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        cs = ctrl | Gdk.ModifierType.SHIFT_MASK
+        k = Gdk.keyval_to_lower(ev.keyval)
+        cur = self.current()
+        if mods in (ctrl, cs):  # zoom, with or without Shift (Ctrl++ needs Shift on most layouts)
+            if k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+                self.zoom(self.scale + 0.1); return True
+            if k in (Gdk.KEY_minus, Gdk.KEY_underscore, Gdk.KEY_KP_Subtract):
+                self.zoom(self.scale - 0.1); return True
+            if k in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                self.zoom(1.0); return True
+        if mods == cs:
+            if k == Gdk.KEY_t:
+                self.new_tab(); return True
+            if k == Gdk.KEY_w and cur:
+                cur.close(); return True
+            if k == Gdk.KEY_g:
+                self.toggle_grid(); return True
+            if k == Gdk.KEY_c and cur:
+                cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
+            if k == Gdk.KEY_v and cur:
+                cur.term.paste_clipboard(); return True
+        if mods == ctrl:
+            if k == Gdk.KEY_Page_Down:
+                self.cycle(1); return True
+            if k == Gdk.KEY_Page_Up:
+                self.cycle(-1); return True
+        if mods == Gdk.ModifierType.MOD1_MASK and Gdk.KEY_1 <= k <= Gdk.KEY_9:
+            i = k - Gdk.KEY_1
+            if i < len(self._tabs):
+                self.select(self._tabs[i])
+            return True
+        return False
+
+    def on_destroy(self, *_):
+        # widgets are torn down after this; tab callbacks must not touch the layout
+        if self.save_id:
+            GLib.source_remove(self.save_id)
+        self.save()  # before the shells go, so their folders are still readable
+        self.closing = True
+        for t in self._tabs:
+            t.kill()
+        Gtk.main_quit()
+
+
+def main():
+    os.makedirs(STATUS_DIR, exist_ok=True)
+    App()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, Gtk.main_quit)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

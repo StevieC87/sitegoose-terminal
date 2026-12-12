@@ -1,0 +1,79 @@
+# SiteGoose Terminal
+
+**See at a glance which AI coding session needs you.** A light Linux terminal whose tabs show whether your agent is *working*, *needs you* or is *done*. Free, from [SiteGoose](https://sitegoose.com).
+
+![Tabs showing working, needs you and done](docs/tabs.png)
+
+Running several Claude Code, Codex, Gemini or opencode sessions means clicking through windows to find the one that finished or is stuck waiting for a "yes". Mac has tools for this; on Linux nothing did it inside the terminal itself. Now something does.
+
+## What it does
+
+- **Status on every tab:** orange **working…** · blue **needs you** · green **done**
+- **A pop-up and a sound** when a tab you're not looking at needs you or finishes
+- **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize
+- **Branch a Claude session:** ▾ → *Branch Claude session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
+- **Your own name and colour per tab**, separate from the status colour (double-click to rename, ▾ for the menu)
+- **Picks up where you left off:** tabs, names, colours, folders, grid and zoom come back on restart
+- **Light and native:** Python + GTK + VTE (the engine behind GNOME Terminal), about 65 MB of RAM with 4 tabs, no Electron, no accounts, no telemetry
+
+![Grid view](docs/grid.png)
+
+## Works with
+
+| Tool | Working | Needs you | Done |
+|---|---|---|---|
+| Claude Code (hooks) | ✓ | ✓ | ✓ |
+| Codex CLI (notify) | ✓ | | ✓ |
+| Anything else: Gemini CLI, opencode, Aider, long builds… | ✓ | | ✓ |
+
+"Anything else" works by watching the tab: output moving means working, output stopping means done. Only tools that report a permission prompt (Claude Code today) can show **needs you**.
+
+## Install
+
+Linux only (it uses GNOME's terminal engine). Needs Python 3 with GTK 3 and VTE:
+
+```sh
+# Ubuntu / Debian
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-vte-2.91
+# Fedora:  sudo dnf install python3-gobject vte291
+# Arch:    sudo pacman -S python-gobject vte3
+
+git clone https://github.com/StevieC87/sitegoose-terminal.git
+cd sitegoose-terminal
+./install.sh
+```
+
+`install.sh` adds **SiteGoose Terminal** to your app menu and connects Claude Code and Codex. It keeps your existing settings and backs them up first (`*.bak-sitegoose`). The hooks do nothing outside SiteGoose Terminal, so your other terminals are unaffected. Restart running Claude Code / Codex sessions afterwards.
+
+Optional: the free [JetBrains Mono](https://www.jetbrains.com/lp/mono/) font (`sudo apt install fonts-jetbrains-mono`). Without it, your system's monospace font is used.
+
+To remove: `./uninstall.sh`
+
+## Keys
+
+| Keys | Action |
+|---|---|
+| Ctrl+Shift+T | New tab (in the current folder) |
+| Ctrl+Shift+W | Close tab |
+| Ctrl+Shift+G | Grid view on/off |
+| Ctrl+PgUp / PgDn, Alt+1…9 | Switch tabs |
+| Ctrl+Shift+C / V | Copy / paste |
+| Ctrl + / − / 0 | Zoom in / out / reset |
+| Double-click tab | Rename |
+| Middle-click tab | Close |
+| Drag tab | Reorder (with one tab: move the window) |
+| Right-click + drag anywhere | Move the window |
+
+## How it works
+
+Each tab sets `SITEGOOSE_TAB_ID`. Agent hooks run `sitegoose-hook.sh <status>`, which writes the status to a small file in `$XDG_RUNTIME_DIR/sitegoose-terminal/`; the app checks those files a few times a second. Any tool can report status the same way:
+
+```sh
+printf working > "$SITEGOOSE_TAB_DIR/$SITEGOOSE_TAB_ID"   # or waiting / done
+```
+
+Each tab is its own process: if a program in one tab crashes, only that tab closes.
+
+## License
+
+MIT. SiteGoose name and logo © SiteGoose.

@@ -592,6 +592,7 @@ class App(Gtk.Window):
         self.cur = None
         self.grid_mode = False
         self.scale = 1.0
+        self.favourites = []  # folders you open often
         self.closing = False  # set while the window is being destroyed
         self.greeted = False  # the goose banner shows once, in the first tab
         self.save_id = 0
@@ -604,6 +605,10 @@ class App(Gtk.Window):
         add.get_style_context().add_class("ct-add")
         add.set_tooltip_text("New tab (Ctrl+Shift+T)")
         add.connect("clicked", lambda *_: self.new_tab())
+        self.fav_btn = Gtk.Button.new_from_icon_name("folder-symbolic", Gtk.IconSize.MENU)
+        self.fav_btn.get_style_context().add_class("ct-add")
+        self.fav_btn.set_tooltip_text("Favourite folders: open a new tab there")
+        self.fav_btn.connect("clicked", lambda *_: self.fav_menu())
         self.grid_btn = Gtk.Button.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.MENU)
         self.grid_btn.get_style_context().add_class("ct-add")
         self.grid_btn.set_tooltip_text("Show all tabs side by side (Ctrl+Shift+G)")
@@ -618,6 +623,7 @@ class App(Gtk.Window):
             bar.pack_start(img, False, False, 0)
         bar.pack_start(self.strip, True, True, 0)
         bar.pack_start(add, False, False, 0)
+        bar.pack_start(self.fav_btn, False, False, 0)
         bar.pack_start(self.grid_btn, False, False, 0)
         grip = Gtk.Box()  # empty title-bar space: grab here to move the window
         grip.set_size_request(48, -1)
@@ -678,6 +684,8 @@ class App(Gtk.Window):
                          color=color, save=False)
         if not self._tabs:
             self.new_tab(os.getcwd(), save=False)
+        favs = data.get("favourites")
+        self.favourites = [f for f in favs if isinstance(f, str)][:50] if isinstance(favs, list) else []
         self.grid_mode = bool(data.get("grid"))
         self.mark_grid_btn()
         cur = data.get("current", 0)
@@ -693,6 +701,7 @@ class App(Gtk.Window):
             "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
             "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
             "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd()} for t in self._tabs],
+            "favourites": self.favourites,
         }
         try:
             os.makedirs(os.path.dirname(SESSION), exist_ok=True)
@@ -824,6 +833,55 @@ class App(Gtk.Window):
         base = re.sub(r"^\W+", "", tab.label()) or "claude"  # drop Claude's spinner glyph
         self.new_tab(tab.cwd(), name=f"{base} (branch)"[:60], color=tab.color,
                      cmd=f"claude --resume {sid} --fork-session")
+
+    def fav_menu(self):
+        """Favourite folders: click one to open a new tab there."""
+        menu = Gtk.Menu()
+        home = os.path.expanduser("~")
+
+        def item(markup, fn, parent=menu, sensitive=True):
+            it = Gtk.MenuItem()
+            lbl = Gtk.Label(xalign=0)
+            lbl.set_markup(markup)
+            it.add(lbl)
+            it.connect("activate", lambda *_: fn())
+            it.set_sensitive(sensitive)
+            parent.append(it)
+            return it
+
+        def short(path):
+            return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+        for f in self.favourites:
+            name = GLib.markup_escape_text(os.path.basename(f.rstrip("/")) or f)
+            where = GLib.markup_escape_text(short(f))
+            ok = os.path.isdir(f)
+            item(f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
+                 lambda f=f: self.new_tab(f), sensitive=ok)
+        if not self.favourites:
+            item("<span alpha='55%'>No favourites yet</span>", lambda: None, sensitive=False)
+        menu.append(Gtk.SeparatorMenuItem())
+        cwd = self.cur.cwd() if self.cur else None
+        item(f"Add this tab's folder  <span alpha='55%'>{GLib.markup_escape_text(short(cwd or ''))}</span>",
+             lambda: self.add_favourite(cwd), sensitive=bool(cwd) and cwd not in self.favourites)
+        if self.favourites:
+            remove = Gtk.Menu()
+            for f in self.favourites:
+                item(GLib.markup_escape_text(short(f)), lambda f=f: self.remove_favourite(f), remove)
+            item("Remove", lambda: None).set_submenu(remove)
+        menu.show_all()
+        menu.attach_to_widget(self.fav_btn, None)
+        menu.popup_at_widget(self.fav_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def add_favourite(self, path):
+        if path and os.path.isdir(path) and path not in self.favourites:
+            self.favourites.append(path)
+            self.save_soon()
+
+    def remove_favourite(self, path):
+        if path in self.favourites:
+            self.favourites.remove(path)
+            self.save_soon()
 
     def close_others(self, keep):
         for t in [t for t in self._tabs if t is not keep]:

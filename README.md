@@ -12,6 +12,7 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 - **A pop-up and a sound** when a tab you're not looking at needs you or finishes
 - **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize
 - **Branch a Claude session:** ▾ → *Branch Claude session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
+- **Favourite folders:** the folder button opens a new tab straight in a project you use often; no more `cd`. New tabs also open in the folder of the tab you're in
 - **Your own name and colour per tab**, separate from the status colour (double-click to rename, ▾ for the menu)
 - **Picks up where you left off:** tabs, names, colours, folders, grid and zoom come back on restart
 - **Light and native:** Python + GTK + VTE (the engine behind GNOME Terminal), about 65 MB of RAM with 4 tabs, no Electron, no accounts, no telemetry

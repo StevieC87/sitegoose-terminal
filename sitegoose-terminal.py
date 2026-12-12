@@ -105,6 +105,9 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-grid.on .ct-pane {{ border: 1px solid #2b2d31; }}
 .ct-grid.on .ct-pane.ct-drop {{ border-color: #c8cbd1; }}
 .ct-grid.on .ct-pane.active {{ border-color: #6b6e75; }}
+/* the tab a clicked pop-up was about: flashes for a few seconds */
+.ct-grid.on .ct-pane.ct-flash {{ border: 3px solid #fff; }}
+.ct-tab.ct-flash {{ background: #4a4d54; }}
 """.encode()
 
 
@@ -353,8 +356,14 @@ class Tab(Gtk.Box):
         self.note_entry.set_margin_end(8)
         self.note_entry.connect("activate", lambda *_: (self.save_note(), self.term.grab_focus()))
         self.note_entry.connect("focus-out-event", lambda *_: self.save_note() or False)
+        self.recap_open = False  # click the line to see all of it, wrapped
+        # in grid view the tab bar is far away, so the status dot sits here too
+        self.recap_dot = Gtk.Label()
+        self.recap_dot.set_margin_start(10)
+        self.recap_dot.set_no_show_all(True)
         self.recap_row = Gtk.Box(spacing=8)
         self.recap_row.get_style_context().add_class("ct-recap")
+        self.recap_row.pack_start(self.recap_dot, False, False, 0)
         self.recap_row.pack_start(self.recap, True, True, 0)
         self.recap_row.pack_start(self.note_entry, False, False, 0)
         self.recap.show()
@@ -391,6 +400,7 @@ class Tab(Gtk.Box):
         handle.connect("button-release-event", self.on_pane_release)
         handle.show()
         self.pane_press = None
+        self.pane_dragged = False
         self.drop_target = None
         self.pack_start(handle, False, False, 0)
         self.pack_start(self.find_row, False, False, 0)
@@ -647,8 +657,11 @@ class Tab(Gtk.Box):
     def set_status(self, status):
         if status:
             self.dot.set_markup(f'<span foreground="{STATUS_COLORS[status]}">●</span>')
+            self.recap_dot.set_markup(f'<span foreground="{STATUS_COLORS[status]}" size="small">●</span>')
+            self.recap_dot.set_tooltip_text(BADGE[status])
             self.badge.set_text(BADGE[status])
         self.dot.set_visible(bool(status) and not self.wide)
+        self.recap_dot.set_visible(bool(status) and not self.app.single)
         self.badge.set_visible(bool(status) and self.wide)
         for w in (self.badge, ):
             ctx = w.get_style_context()
@@ -741,7 +754,7 @@ class Tab(Gtk.Box):
         cwd = self.cwd() or ""
         where = "~" + cwd[len(home):] if cwd == home or cwd.startswith(home + "/") else cwd
         esc = GLib.markup_escape_text
-        short = where if len(where) <= 32 else "…/" + "/".join(where.split("/")[-2:])  # leave room for the request
+        short = where if len(where) <= 32 or self.recap_open else "…/" + "/".join(where.split("/")[-2:])  # leave room for the request
         parts = [f"<span alpha='60%'>{esc(short)}</span>"] if where else []
         if self.last_prompt:
             parts.append(f"you asked: <b>{esc(self.last_prompt)}</b> "
@@ -803,17 +816,27 @@ class Tab(Gtk.Box):
                 pass
             self.pid = None
 
+    def toggle_recap(self):
+        """Click the recap line: the whole line, wrapped; click again for one line."""
+        self.recap_open = not self.recap_open
+        self.recap.set_line_wrap(self.recap_open)
+        self.recap.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.recap.set_ellipsize(Pango.EllipsizeMode.NONE if self.recap_open else Pango.EllipsizeMode.END)
+        self.update_recap()
+
     def on_pane_press(self, w, ev):
-        if ev.button == 1 and self.app.grid_mode:
+        if ev.button == 1:
             self.pane_press = (ev.x_root, ev.y_root)
+            self.pane_dragged = False
             self.app.select(self)
         return False
 
     def on_pane_motion(self, w, ev):
-        if not self.pane_press:
+        if not self.pane_press or not self.app.grid_mode:
             return False
         if abs(ev.x_root - self.pane_press[0]) + abs(ev.y_root - self.pane_press[1]) < 10:
             return False
+        self.pane_dragged = True
         w.get_window().set_cursor(Gdk.Cursor.new_from_name(w.get_display(), "grabbing"))
         target = self.app.pane_at(ev.x_root, ev.y_root)
         target = target if target is not self else None
@@ -835,6 +858,8 @@ class Tab(Gtk.Box):
         if target:
             target.get_style_context().remove_class("ct-drop")
             self.app.swap(self, target)
+        elif not self.pane_dragged:
+            self.toggle_recap()
         return False
 
     def open_find(self):
@@ -919,6 +944,7 @@ class App(Gtk.Window):
         self.single = True  # the view shows one tab (grid off, or the current tab is left out of it)
         self.scale = 1.0
         self.favourites = []  # folders you open often
+        self.fav_colors = {}  # a favourite's tab colour: its tabs always open in it
         self.agents = installed_agents()
         self.show_recap = True  # the one-line recap above each terminal
         self.notify_on = self.sound_on = True  # pop-ups and sounds when a tab needs you or is done
@@ -1025,6 +1051,9 @@ class App(Gtk.Window):
             self.new_tab(os.getcwd(), save=False, inherit=False)
         favs = data.get("favourites")
         self.favourites = [f for f in favs if isinstance(f, str)][:50] if isinstance(favs, list) else []
+        cols = data.get("favourite_colours")
+        self.fav_colors = {f: c for f, c in cols.items() if f in self.favourites and c in [h for _, h in TAB_COLORS]} \
+            if isinstance(cols, dict) else {}
         agent = data.get("new_tab_agent")
         self.default_agent = agent if agent in [c for _, c in self.agents] else None
         self.mark_add_btn()
@@ -1049,7 +1078,7 @@ class App(Gtk.Window):
                       "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
             "recap": self.show_recap,
             "notifications": self.notify_on, "sounds": self.sound_on,
-            "favourites": self.favourites,
+            "favourites": self.favourites, "favourite_colours": self.fav_colors,
             "new_tab_agent": self.default_agent,
         }
         try:
@@ -1130,6 +1159,8 @@ class App(Gtk.Window):
         if root:
             self.view.pack_start(root, True, True, 0)
         self.view.show_all()
+        for t in self._tabs:
+            t.set_status(t.status)  # the dot on the recap line shows in the grid only
 
     def mark_grid_btn(self):
         ctx = self.grid_btn.get_style_context()
@@ -1225,19 +1256,23 @@ class App(Gtk.Window):
         def short(path):
             return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
 
+        def dot(hexc):
+            return f'<span foreground="{hexc}">●</span>  ' if hexc else "○  "
+
         for f in self.favourites:
             name = GLib.markup_escape_text(os.path.basename(f.rstrip("/")) or f)
             where = GLib.markup_escape_text(short(f))
             ok = os.path.isdir(f)
-            fav = item(f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
-                       lambda f=f: self.new_tab(f, cmd=self.default_agent, inherit=False), sensitive=ok,
-                       click_only=ok and bool(self.agents))
+            color = self.fav_colors.get(f)
+            fav = item(dot(color) + f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
+                       lambda f=f, color=color: self.new_tab(f, cmd=self.default_agent, color=color, inherit=False),
+                       sensitive=ok, click_only=ok and bool(self.agents))
             if ok and self.agents:  # choose what to start there: shell, Claude Code, Codex…
                 sub = Gtk.Menu()
                 for label, cmd in [("Shell", None)] + self.agents:
                     star = "  <span alpha='55%'>(+ default)</span>" if cmd == self.default_agent else ""
                     item(GLib.markup_escape_text(f"Open with {label}" if cmd else "Open in a shell") + star,
-                         lambda f=f, cmd=cmd: self.new_tab(f, cmd=cmd, inherit=False), sub)
+                         lambda f=f, cmd=cmd, color=color: self.new_tab(f, cmd=cmd, color=color, inherit=False), sub)
                 fav.set_submenu(sub)
         if not self.favourites:
             item("<span alpha='55%'>No favourites yet</span>", lambda: None, sensitive=False)
@@ -1246,6 +1281,14 @@ class App(Gtk.Window):
         item(f"Add this tab's folder  <span alpha='55%'>{GLib.markup_escape_text(short(cwd or ''))}</span>",
              lambda: self.add_favourite(cwd), sensitive=bool(cwd) and cwd not in self.favourites)
         if self.favourites:
+            colours = Gtk.Menu()
+            for f in self.favourites:
+                pick = Gtk.Menu()
+                for cname, hexc in TAB_COLORS + [("No colour", None)]:
+                    item(dot(hexc) + cname, lambda f=f, c=hexc: self.set_fav_color(f, c), pick)
+                item(dot(self.fav_colors.get(f)) + GLib.markup_escape_text(short(f)), lambda: None, colours) \
+                    .set_submenu(pick)
+            item("Colour", lambda: None).set_submenu(colours)
             remove = Gtk.Menu()
             for f in self.favourites:
                 item(GLib.markup_escape_text(short(f)), lambda f=f: self.remove_favourite(f), remove)
@@ -1304,11 +1347,21 @@ class App(Gtk.Window):
     def add_favourite(self, path):
         if path and os.path.isdir(path) and path not in self.favourites:
             self.favourites.append(path)
+            if self.cur and self.cur.color:  # it keeps the colour of the tab it was added from
+                self.fav_colors[path] = self.cur.color
             self.save_soon()
+
+    def set_fav_color(self, path, hexc):
+        if hexc:
+            self.fav_colors[path] = hexc
+        else:
+            self.fav_colors.pop(path, None)
+        self.save_soon()
 
     def remove_favourite(self, path):
         if path in self.favourites:
             self.favourites.remove(path)
+            self.fav_colors.pop(path, None)
             self.save_soon()
 
     def close_others(self, keep):
@@ -1432,11 +1485,43 @@ class App(Gtk.Window):
         text, sound = NOTIFY[status]
         n = self._tabs.index(tab) + 1
         if self.notify_on:
-            spawn_quiet(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
-                         f"Tab {n}: {tab.label()}", f"Claude {text}"])
+            # clicking the pop-up brings this tab up and flashes it
+            try:
+                p = Gio.Subprocess.new(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
+                                        "-A", "default=Show tab", f"Tab {n}: {tab.label()}", f"Claude {text}"],
+                                       Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+                p.communicate_utf8_async(None, None, lambda p, res: self.on_notify_reply(tab, p, res))
+            except GLib.Error:
+                pass
         if self.sound_on:
             spawn_quiet(["canberra-gtk-play", "-i", sound])
         self.set_urgency_hint(True)  # the dock still highlights the window
+
+    def on_notify_reply(self, tab, p, res):
+        try:
+            _, out, _ = p.communicate_utf8_finish(res)
+        except GLib.Error:
+            return
+        if (out or "").strip() != "default" or self.closing or tab not in self._tabs:
+            return
+        self.present()
+        self.select(tab)
+        self.flash(tab)
+
+    def flash(self, tab):
+        """Light up a tab's square and button for a few seconds so you can see which one it was."""
+        widgets = [tab, tab.button]
+        for w in widgets:
+            w.get_style_context().add_class("ct-flash")
+        tab.flash_id = getattr(tab, "flash_id", 0) + 1
+        fid = tab.flash_id
+
+        def off():
+            if getattr(tab, "flash_id", 0) == fid:
+                for w in widgets:
+                    w.get_style_context().remove_class("ct-flash")
+            return False
+        GLib.timeout_add(3000, off)
 
     # ---- keys ----
 
@@ -1476,7 +1561,12 @@ class App(Gtk.Window):
             if k == Gdk.KEY_c and cur:
                 cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
             if k == Gdk.KEY_v and cur:
-                cur.term.paste_clipboard(); return True
+                clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                if clip.wait_is_image_available() and not clip.wait_is_text_available():
+                    cur.term.feed_child(b"\x16")  # a screenshot: send Ctrl+V so Claude/Codex reads the image itself
+                else:
+                    cur.term.paste_clipboard()
+                return True
             if k == Gdk.KEY_f and cur:
                 cur.open_find(); return True
             if k == Gdk.KEY_q:
@@ -1521,6 +1611,11 @@ class App(Gtk.Window):
 
 
 def main():
+    try:  # the name System Monitor shows instead of "python3" (15 characters at most)
+        import ctypes
+        ctypes.CDLL(None).prctl(15, b"SiteGoose Term", 0, 0, 0)  # 15 = PR_SET_NAME
+    except Exception:
+        pass
     # matches sitegoose-terminal.desktop, so the dock shows the goose icon for this window
     GLib.set_prgname("sitegoose-terminal")
     GLib.set_application_name("SiteGoose Terminal")

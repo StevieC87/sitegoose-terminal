@@ -8,14 +8,16 @@ Status shows as a label + tint on the tab; your own tab colour (▾ menu) is the
 bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
 saved to ~/.config/sitegoose-terminal/session.json.
 """
-import json, math, os, re, signal, time, uuid
+import json, math, os, re, signal, stat, time, uuid
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Pango
 
-STATUS_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "sitegoose-terminal")
+# private per-user folder; without XDG_RUNTIME_DIR, a per-uid one in /tmp (checked in status_dir())
+STATUS_DIR = (os.path.join(os.environ["XDG_RUNTIME_DIR"], "sitegoose-terminal") if os.environ.get("XDG_RUNTIME_DIR")
+              else os.path.join("/tmp", f"sitegoose-terminal-{os.getuid()}"))
 SESSION = os.path.join(GLib.get_user_config_dir(), "sitegoose-terminal", "session.json")
 STATUSES = ("working", "waiting", "done")
 POLL_MS = 400
@@ -184,6 +186,15 @@ def rgba(s):
     return c
 
 
+def status_dir():
+    """Create the status folder, and refuse one that another user owns or could write to."""
+    os.makedirs(STATUS_DIR, mode=0o700, exist_ok=True)
+    st = os.lstat(STATUS_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise SystemExit(f"SiteGoose Terminal: {STATUS_DIR} is not a folder owned by you; remove it and retry")
+    os.chmod(STATUS_DIR, 0o700)
+
+
 def spawn_quiet(argv):
     """Run a helper (notify-send, sound) without blocking; GLib reaps it."""
     try:
@@ -221,7 +232,7 @@ class Tab(Gtk.Box):
         self.term.set_colors(rgba(FG), rgba(BG), [rgba(c) for c in PALETTE])
         self.term.set_cursor_blink_mode(Vte.CursorBlinkMode.OFF)
         self.term.set_mouse_autohide(True)
-        self.term.connect("child-exited", lambda *_: self.close())
+        self.term.connect("child-exited", self.on_child_exited)
         self.term.connect("window-title-changed", self.on_title)
         self.term.connect("focus-in-event", lambda *_: self.app.select(self, focus=False))
         self.term.connect("commit", self.on_input)
@@ -252,7 +263,7 @@ class Tab(Gtk.Box):
         self.edit.get_style_context().add_class("ct-edit")
         self.edit.connect("activate", lambda *_: self.finish_rename(True))
         self.edit.connect("key-press-event", self.on_edit_key)
-        self.edit.connect("focus-out-event", lambda *_: self.finish_rename(True))
+        self.edit.connect("focus-out-event", lambda *_: self.finish_rename(True, only_if_changed=True))
         self.title_stack = Gtk.Stack(hexpand=True)
         self.title_stack.add_named(self.title, "label")
         self.title_stack.add_named(self.edit, "edit")
@@ -305,6 +316,10 @@ class Tab(Gtk.Box):
         self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env,
                               GLib.SpawnFlags.DEFAULT, None, None, -1, None,
                               self.on_spawned)
+
+    def on_child_exited(self, *_):
+        self.pid = None  # already reaped by VTE; the number may belong to another process now
+        self.close()
 
     def on_spawned(self, term, pid, error):
         if error or pid == -1:
@@ -392,18 +407,20 @@ class Tab(Gtk.Box):
     def rename(self):
         """Edit the name right in the tab: Enter saves, Esc cancels, empty = automatic."""
         self.editing = True
-        self.edit.set_text(self.name or self.auto_title)
+        self.edit_start = self.name or self.auto_title
+        self.edit.set_text(self.edit_start)
         self.title_stack.set_visible_child_name("edit")
         self.edit.grab_focus()
         self.edit.select_region(0, -1)
 
-    def finish_rename(self, commit):
+    def finish_rename(self, commit, only_if_changed=False):
+        """Enter saves (even an unchanged name: that pins it); clicking away saves only edits."""
         if not self.editing:
             return
         self.editing = False
-        if commit:
-            text = self.edit.get_text().strip()
-            self.name = text if text and text != self.auto_title else None
+        text = self.edit.get_text().strip()
+        if commit and not (only_if_changed and text == self.edit_start):
+            self.name = text or None
             self.title.set_text(self.label())
             self.app.save_soon()
         self.title_stack.set_visible_child_name("label")
@@ -520,13 +537,17 @@ class Tab(Gtk.Box):
 
     def poll(self):
         self.detect()
-        status = self.read_file() or self.gen  # a full hook (Claude) wins over detection
+        hooked = self.read_file()
+        if hooked:
+            self.gen = None  # a full hook (Claude) owns the status; drop detection meanwhile
+        status = hooked or self.gen
         if status != self.status:
             self.status = status
             self.set_status(status)
             # detected "done" only pings after real work, not after every short command
-            if status == "waiting" or (status == "done" and (self.file_status == "done" or self.worked >= 5)):
+            if status == "waiting" or (status == "done" and (hooked == "done" or self.worked >= 5)):
                 self.app.notify(self, status)
+            self.worked = 0
 
     def session_id(self):
         """The Claude session running in this tab, as recorded by the hook."""
@@ -631,20 +652,30 @@ class App(Gtk.Window):
                 data = json.load(f)
         except Exception:
             pass  # no session yet, or a broken file: start fresh
-        w, h = data.get("size") or (1100, 700)
-        self.set_default_size(int(w), int(h))
+        if not isinstance(data, dict):
+            data = {}
+        try:
+            w, h = (int(v) for v in data.get("size"))
+            self.set_default_size(min(max(w, 300), 10000), min(max(h, 200), 10000))
+        except Exception:
+            self.set_default_size(1100, 700)
         try:
             self.scale = min(3.0, max(0.5, float(data.get("scale", 1.0))))
         except Exception:
             pass
-        for t in data.get("tabs") or []:
+        tabs = data.get("tabs")
+        for t in tabs if isinstance(tabs, list) else []:
+            if not isinstance(t, dict):
+                continue
             cwd = t.get("cwd")
             if not (isinstance(cwd, str) and os.path.isdir(cwd)):
                 cwd = os.path.expanduser("~")
             color = t.get("color")
             if color not in [c for _, c in TAB_COLORS]:
                 color = None
-            self.new_tab(cwd, name=t.get("name") or None, color=color, save=False)
+            name = t.get("name")
+            self.new_tab(cwd, name=name[:200] if isinstance(name, str) and name else None,
+                         color=color, save=False)
         if not self._tabs:
             self.new_tab(os.getcwd(), save=False)
         self.grid_mode = bool(data.get("grid"))
@@ -761,7 +792,9 @@ class App(Gtk.Window):
                 (ctx.add_class if t is self.cur else ctx.remove_class)("active")
 
     def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None):
-        cwd = cwd or (self.cur and self.cur.cwd()) or os.path.expanduser("~")
+        cwd = cwd or (self.cur and self.cur.cwd())
+        if not (cwd and os.path.isdir(cwd)):  # e.g. the folder was deleted: "/x (deleted)"
+            cwd = os.path.expanduser("~")
         tab = Tab(self, cwd, name, color, greet=not self.greeted, cmd=cmd)
         self.greeted = True
         tab.show_all()
@@ -820,6 +853,10 @@ class App(Gtk.Window):
         i = self._tabs.index(tab)
         self._tabs.remove(tab)
         self.strip.remove(tab.button)
+        if tab.get_parent():
+            tab.get_parent().remove(tab)
+        # free the terminal and close its pty, after any signal handler that got us here returns
+        GLib.idle_add(lambda: (tab.button.destroy(), tab.destroy()) and False)
         if not self._tabs:
             self.destroy()
             return
@@ -881,7 +918,7 @@ class App(Gtk.Window):
         if mods in (ctrl, cs):  # zoom, with or without Shift (Ctrl++ needs Shift on most layouts)
             if k in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
                 self.zoom(self.scale + 0.1); return True
-            if k in (Gdk.KEY_minus, Gdk.KEY_underscore, Gdk.KEY_KP_Subtract):
+            if k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
                 self.zoom(self.scale - 0.1); return True
             if k in (Gdk.KEY_0, Gdk.KEY_KP_0):
                 self.zoom(1.0); return True
@@ -905,7 +942,7 @@ class App(Gtk.Window):
             i = k - Gdk.KEY_1
             if i < len(self._tabs):
                 self.select(self._tabs[i])
-            return True
+                return True
         return False
 
     def on_destroy(self, *_):
@@ -923,9 +960,11 @@ def main():
     # matches sitegoose-terminal.desktop, so the dock shows the goose icon for this window
     GLib.set_prgname("sitegoose-terminal")
     GLib.set_application_name("SiteGoose Terminal")
-    os.makedirs(STATUS_DIR, exist_ok=True)
-    App()
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, Gtk.main_quit)
+    status_dir()
+    app = App()
+    # Ctrl+C, logout and shutdown close the window properly, so the session is saved
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: app.destroy() or False)
     Gtk.main()
 
 

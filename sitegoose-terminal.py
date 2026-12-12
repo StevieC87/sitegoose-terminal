@@ -13,7 +13,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Pango
+from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Gio, Pango
 
 # private per-user folder; without XDG_RUNTIME_DIR, a per-uid one in /tmp (checked in status_dir())
 STATUS_DIR = (os.path.join(os.environ["XDG_RUNTIME_DIR"], "sitegoose-terminal") if os.environ.get("XDG_RUNTIME_DIR")
@@ -186,6 +186,57 @@ def rgba(s):
     return c
 
 
+# Ctrl+click targets: web links, and file/folder paths (absolute, ~/..., ./..., or a/b relative)
+PCRE2_FLAGS = 0x00000400 | 0x00080000  # MULTILINE (VTE requires it) | UTF
+LINK_PATTERNS = [
+    r"\b(?:https?|ftp|file)://[^\s<>\"'`]*[^\s<>\"'`.,;:!?)\]]",
+    r"(?:~|\.{1,2})?/[\w.\-@+%~/]*[\w\-@+%~/](?::\d+){0,2}",
+    r"\b[\w.\-@+]+(?:/[\w.\-@+%]+)+(?::\d+){0,2}",
+]
+
+
+def open_target(text, cwd):
+    """Open a clicked link in the browser, a folder in the file manager, or show a file in its
+    folder (selected). True if something was opened."""
+    text = text.strip().strip("'\"`")
+    try:
+        if re.match(r"^[a-z][a-z0-9+.-]*://", text, re.I):
+            Gio.AppInfo.launch_default_for_uri(text, None)
+            return True
+        path = re.sub(r"(?::\d+){1,2}$", "", text)  # drop :line:col
+        path = os.path.expanduser(path)
+        if not os.path.isabs(path):
+            path = os.path.join(cwd or os.path.expanduser("~"), path)
+        if os.path.isdir(path):
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(path).get_uri(), None)
+            return True
+        if os.path.exists(path):
+            show_in_folder(path)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def show_in_folder(path):
+    """Open the file's folder with the file selected; plain folder if the file manager can't."""
+    uri = Gio.File.new_for_path(path).get_uri()
+    parent = Gio.File.new_for_path(os.path.dirname(path)).get_uri()
+
+    def done(bus, res):
+        try:
+            bus.call_finish(res)
+        except Exception:
+            Gio.AppInfo.launch_default_for_uri(parent, None)
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                 "org.freedesktop.FileManager1", "ShowItems", GLib.Variant("(ass)", ([uri], "")),
+                 None, Gio.DBusCallFlags.NONE, 3000, None, done)
+    except Exception:
+        Gio.AppInfo.launch_default_for_uri(parent, None)
+
+
 def status_dir():
     """Create the status folder, and refuse one that another user owns or could write to."""
     os.makedirs(STATUS_DIR, mode=0o700, exist_ok=True)
@@ -237,6 +288,15 @@ class Tab(Gtk.Box):
         self.term.connect("focus-in-event", lambda *_: self.app.select(self, focus=False))
         self.term.connect("commit", self.on_input)
         self.term.connect("contents-changed", self.on_output)
+        # Ctrl+click opens links, files and folders (plain click still selects text)
+        self.term.set_allow_hyperlink(True)  # links programs mark themselves (OSC 8), e.g. Claude Code
+        for pattern in LINK_PATTERNS:
+            try:
+                tag = self.term.match_add_regex(Vte.Regex.new_for_match(pattern, -1, PCRE2_FLAGS), 0)
+                self.term.match_set_cursor_name(tag, "pointer")
+            except Exception:
+                pass
+        self.term.connect("button-press-event", self.on_term_click)
         self.get_style_context().add_class("ct-pane")
         sb = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
                            adjustment=self.term.get_vadjustment())
@@ -316,6 +376,12 @@ class Tab(Gtk.Box):
         self.term.spawn_async(Vte.PtyFlags.DEFAULT, cwd, argv, env,
                               GLib.SpawnFlags.DEFAULT, None, None, -1, None,
                               self.on_spawned)
+
+    def on_term_click(self, term, ev):
+        if ev.button != 1 or not (ev.state & Gdk.ModifierType.CONTROL_MASK):
+            return False
+        target = term.hyperlink_check_event(ev) or (term.match_check_event(ev) or (None,))[0]
+        return bool(target) and open_target(target, self.cwd())
 
     def on_child_exited(self, *_):
         self.pid = None  # already reaped by VTE; the number may belong to another process now

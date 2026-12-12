@@ -3,11 +3,23 @@
 [ -n "$SITEGOOSE_TAB_ID" ] && [ -n "$SITEGOOSE_TAB_DIR" ] || exit 0
 input=$(cat 2>/dev/null)   # hook JSON from stdin
 f="$SITEGOOSE_TAB_DIR/$SITEGOOSE_TAB_ID"
-if [ "$1" = clear ]; then rm -f "$f" "$f.session"; exit 0; fi
+if [ "$1" = clear ]; then rm -f "$f" "$f.session" "$f.agent"; exit 0; fi
 printf '%s' "$1" > "$f.tmp" && mv -f "$f.tmp" "$f"
 # remember the Claude session id so the tab can be branched
 sid=$(printf '%s' "$input" | grep -o '"session_id" *: *"[A-Za-z0-9-]*"' | head -1 | sed 's/.*"\([A-Za-z0-9-]*\)"$/\1/')
-[ -n "$sid" ] && printf '%s' "$sid" > "$f.session"
+[ -n "$sid" ] && printf '%s' "$sid" > "$f.session" && printf claude > "$f.agent"
+# Codex passes its event as an argument: remember its session (for branching) and your last request
+if [ -n "$2" ]; then
+  python3 -c 'import json,re,sys
+e = json.loads(sys.argv[1]); f = sys.argv[2]
+sid = str(e.get("thread-id") or e.get("thread_id") or e.get("session_id") or "")
+if re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
+    open(f + ".session", "w").write(sid); open(f + ".agent", "w").write("codex")
+msgs = e.get("input-messages") or e.get("input_messages") or []
+p = " ".join(str(msgs[-1] if msgs else "").split())[:300]
+if p:
+    open(f + ".prompt.tmp", "w").write(p)' "$2" "$f" 2>/dev/null && [ -f "$f.prompt.tmp" ] && mv -f "$f.prompt.tmp" "$f.prompt"
+fi
 # remember your last request, for the tab's one-line recap
 case "$input" in
   *'"UserPromptSubmit"'*)

@@ -10,27 +10,29 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 
 - **Status on every tab:** a small dot (or the word, when the tab is wide): orange **working…** · blue **needs you** · green **done**
 - **Recap line:** above each terminal, the folder, your last request to Claude and when you sent it, plus a note you can type. Hover a tab to see it too
-- **A pop-up and a sound** when a tab you're not looking at needs you or finishes
-- **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize
-- **Branch a Claude session:** ▾ → *Branch Claude session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
+- **A pop-up and a sound** when a tab you're not looking at needs you or finishes (either can be turned off in the tab ▾ menu)
+- **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize, and drag a square by its top line onto another to swap them
+- **Branch a Claude Code or Codex session:** ▾ → *Branch … session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
 - **Start a tab with your AI already running:** the ▾ next to + opens a new tab with Claude Code, Codex, Gemini… (whichever you have installed), and you can make + do that by default
 - **Favourite folders:** the folder button opens a new tab straight in a project you use often, in a shell or with your AI tool; no more `cd`. New tabs also open in the folder of the tab you're in
 - **Clickable links and paths:** Ctrl+click a URL to open it, a folder to open it, or a file to see it selected in its folder
-- **Your own name and colour per tab**, separate from the status colour (double-click to rename, ▾ for the menu)
+- **Find** (Ctrl+Shift+F): search a tab's text, e.g. for the error your agent printed ten screens ago
+- **Asks before closing** a tab or the window while Claude or another program is still running in it; idle tabs just close
+- **Your own name and colour per tab**, separate from the status colour (double-click to rename, ▾ for the menu); new tabs take the colour of the tab you open them from
 - **Picks up where you left off:** tabs, names, colours, folders, grid and zoom come back on restart
 - **Light and native:** Python + GTK + VTE (the engine behind GNOME Terminal), about 65 MB of RAM with 4 tabs, no Electron, no accounts, no telemetry
 
 ![Grid view](docs/grid.png)
 
-![Branching a Claude session: the original on the left, the branch with the same context on the right](docs/branch.png)
+![Branching a session: the original on the left, the branch with the same context on the right](docs/branch.png)
 
 ## Works with
 
-| Tool | Working | Needs you | Done |
-|---|---|---|---|
-| Claude Code (hooks) | ✓ | ✓ | ✓ |
-| Codex CLI (notify) | ✓ | | ✓ |
-| Anything else: Gemini CLI, opencode, Aider, long builds… | ✓ | | ✓ |
+| Tool | Working | Needs you | Done | Recap | Branch |
+|---|---|---|---|---|---|
+| Claude Code (hooks) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Codex CLI (notify) | ✓ | | ✓ | ✓ | ✓ |
+| Anything else: Gemini CLI, opencode, Aider, long builds… | ✓ | | ✓ | | |
 
 "Anything else" works by watching the tab: output moving means working, output stopping means done. Only tools that report a permission prompt (Claude Code today) can show **needs you**.
 
@@ -61,16 +63,21 @@ To remove: `./uninstall.sh`
 |---|---|
 | Ctrl+Shift+T | New tab (in the current folder; opens your AI tool if you set + to) |
 | Ctrl+Shift+A | New tab with your AI tool running |
-| Ctrl+Shift+W | Close tab |
+| Ctrl+W or Ctrl+Shift+W | Close tab (asks first if something is running) |
+| Ctrl+Shift+Q | Close the window |
 | Ctrl+Shift+G | Grid view on/off |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+PgUp / PgDn, Alt+1…9 | Switch tabs |
+| Ctrl+Shift+PgUp / PgDn | Move the tab left / right |
+| Ctrl+Shift+F | Find in the tab (Enter / Shift+Enter: next / previous, Esc: close) |
+| F11 | Full screen |
 | Ctrl+Shift+C / V | Copy / paste |
 | Ctrl + / − / 0 | Zoom in / out / reset |
 | Ctrl+click a link / path | Open link in browser · open folder · show file in its folder |
 | Double-click tab | Rename |
 | Middle-click tab | Close |
 | Drag tab | Reorder (with one tab: move the window) |
+| Drag a grid square by its top line | Swap it with another square |
 | Right-click + drag anywhere | Move the window |
 
 ## How it works

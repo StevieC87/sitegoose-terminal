@@ -78,6 +78,8 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 
 .ct-recap {{ background: #18191c; border-bottom: 1px solid #26282c; min-height: 26px; }}
 .ct-recap label {{ color: #9a9da3; font-size: 11px; }}
+.ct-find {{ background: #18191c; border-bottom: 1px solid #26282c; padding: 3px 0; }}
+.ct-find label {{ color: #9a9da3; font-size: 11px; }}
 .ct-note {{ background: transparent; color: #e5c07b; border: none; box-shadow: none;
   font-size: 11px; min-height: 0; padding: 2px 6px; }}
 .ct-note:focus {{ background: #26282c; }}
@@ -97,11 +99,9 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-grid.on {{ background: #121315; }}
 .ct-grid.on paned > separator {{ background: #121315; min-width: 5px; min-height: 5px; }}
 .ct-grid.on paned > separator:hover {{ background: #3a3c41; }}
-.ct-grid.on .ct-pane {{ border: 1px solid #2b2d31; border-top: 3px solid #2b2d31; }}
+.ct-grid.on .ct-pane {{ border: 1px solid #2b2d31; }}
+.ct-grid.on .ct-pane.ct-drop {{ border-color: #c8cbd1; }}
 .ct-grid.on .ct-pane.active {{ border-color: #6b6e75; }}
-.ct-grid.on .ct-pane.ct-working {{ border-top-color: #f5a623; }}
-.ct-grid.on .ct-pane.ct-waiting {{ border-top-color: #3b8beb; }}
-.ct-grid.on .ct-pane.ct-done    {{ border-top-color: #2ecc71; }}
 """.encode()
 
 
@@ -359,7 +359,37 @@ class Tab(Gtk.Box):
         body = Gtk.Box()
         body.pack_start(self.term, True, True, 0)
         body.pack_start(sb, False, False, 0)
-        self.pack_start(self.recap_row, False, False, 0)
+        # find bar (Ctrl+Shift+F): Enter / Shift+Enter for next / previous, Esc closes
+        self.find_entry = Gtk.SearchEntry(width_chars=28, placeholder_text="Find in this tab")
+        self.find_entry.connect("search-changed", lambda *_: self.find(1, fresh=True))
+        self.find_entry.connect("activate", lambda *_: self.find(1))
+        self.find_entry.connect("key-press-event", self.on_find_key)
+        self.find_info = Gtk.Label()
+        self.find_info.get_style_context().add_class("ct-dim")
+        self.find_row = Gtk.Box(spacing=6)
+        self.find_row.get_style_context().add_class("ct-find")
+        self.find_row.pack_end(self.find_entry, False, False, 8)
+        self.find_row.pack_end(self.find_info, False, False, 0)
+        for icon, step in (("go-down-symbolic", 1), ("go-up-symbolic", -1)):
+            b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.MENU)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.connect("clicked", lambda *_, st=step: self.find(st))
+            self.find_row.pack_end(b, False, False, 0)
+        self.find_row.show_all()
+        self.find_row.set_no_show_all(True)
+        self.find_row.hide()
+        # in grid view, drag a square by this line onto another square to swap them
+        handle = Gtk.EventBox()
+        handle.add(self.recap_row)
+        handle.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        handle.connect("button-press-event", self.on_pane_press)
+        handle.connect("motion-notify-event", self.on_pane_motion)
+        handle.connect("button-release-event", self.on_pane_release)
+        handle.show()
+        self.pane_press = None
+        self.drop_target = None
+        self.pack_start(handle, False, False, 0)
+        self.pack_start(self.find_row, False, False, 0)
         self.pack_start(body, True, True, 0)
 
         # the tab button in the title bar
@@ -514,10 +544,11 @@ class Tab(Gtk.Box):
         menu.append(Gtk.SeparatorMenuItem())
         add("New tab in this folder", lambda: self.app.new_tab(self.cwd(), color=self.color))
         sid = self.session_id()
-        b = add("Branch Claude session (copy with full context)", lambda: self.app.branch(self, sid))
+        agent = self.session_agent()
+        b = add(f"Branch {agent} session (copy with full context)", lambda: self.app.branch(self, sid))
         b.set_sensitive(bool(sid))
         if not sid:
-            b.set_tooltip_text("Start Claude in this tab first (needs the hooks installed)")
+            b.set_tooltip_text("Start Claude Code or Codex in this tab first (needs the hooks installed)")
         add("Move left", lambda: self.app.move_by(self, -1)).set_sensitive(i > 0)
         add("Move right", lambda: self.app.move_by(self, 1)).set_sensitive(i < n - 1)
         menu.append(Gtk.SeparatorMenuItem())
@@ -528,6 +559,11 @@ class Tab(Gtk.Box):
         recap.set_active(self.app.show_recap)
         recap.connect("toggled", lambda r: self.app.set_show_recap(r.get_active()))
         menu.append(recap)
+        for label, attr in (("Pop-up notifications", "notify_on"), ("Sounds", "sound_on")):
+            chk = Gtk.CheckMenuItem(label=label)
+            chk.set_active(getattr(self.app, attr))
+            chk.connect("toggled", lambda c, a=attr: (setattr(self.app, a, c.get_active()), self.app.save_soon()))
+            menu.append(chk)
         menu.show_all()
         menu.attach_to_widget(self.button, None)
         if ev:
@@ -697,7 +733,8 @@ class Tab(Gtk.Box):
         cwd = self.cwd() or ""
         where = "~" + cwd[len(home):] if cwd == home or cwd.startswith(home + "/") else cwd
         esc = GLib.markup_escape_text
-        parts = [f"<span alpha='60%'>{esc(where)}</span>"] if where else []
+        short = where if len(where) <= 32 else "…/" + "/".join(where.split("/")[-2:])  # leave room for the request
+        parts = [f"<span alpha='60%'>{esc(short)}</span>"] if where else []
         if self.last_prompt:
             parts.append(f"you asked: <b>{esc(self.last_prompt)}</b> "
                          f"<span alpha='60%'>· {time_ago(self.prompt_time)}</span>")
@@ -728,8 +765,16 @@ class Tab(Gtk.Box):
                 self.app.notify(self, status)
             self.worked = 0
 
+    def session_agent(self):
+        """Which tool recorded the session: "Codex" if its hook wrote .agent, else "Claude"."""
+        try:
+            with open(self.status_file + ".agent") as f:
+                return "Codex" if f.read(20).strip() == "codex" else "Claude"
+        except Exception:
+            return "Claude"
+
     def session_id(self):
-        """The Claude session running in this tab, as recorded by the hook."""
+        """The Claude Code / Codex session running in this tab, as recorded by the hook."""
         try:
             with open(self.status_file + ".session") as f:
                 sid = f.read(100).strip()
@@ -749,6 +794,75 @@ class Tab(Gtk.Box):
             except Exception:
                 pass
             self.pid = None
+
+    def on_pane_press(self, w, ev):
+        if ev.button == 1 and self.app.grid_mode:
+            self.pane_press = (ev.x_root, ev.y_root)
+            self.app.select(self)
+        return False
+
+    def on_pane_motion(self, w, ev):
+        if not self.pane_press:
+            return False
+        if abs(ev.x_root - self.pane_press[0]) + abs(ev.y_root - self.pane_press[1]) < 10:
+            return False
+        w.get_window().set_cursor(Gdk.Cursor.new_from_name(w.get_display(), "grabbing"))
+        target = self.app.pane_at(ev.x_root, ev.y_root)
+        target = target if target is not self else None
+        if target is not self.drop_target:
+            if self.drop_target:
+                self.drop_target.get_style_context().remove_class("ct-drop")
+            if target:
+                target.get_style_context().add_class("ct-drop")
+            self.drop_target = target
+        return True
+
+    def on_pane_release(self, w, ev):
+        if not self.pane_press:
+            return False
+        self.pane_press = None
+        if w.get_window():
+            w.get_window().set_cursor(None)
+        target, self.drop_target = self.drop_target, None
+        if target:
+            target.get_style_context().remove_class("ct-drop")
+            self.app.swap(self, target)
+        return False
+
+    def open_find(self):
+        sel = self.term.get_text_selected(Vte.Format.TEXT) if self.term.get_has_selection() else None
+        self.find_row.show()
+        if sel and "\n" not in sel:
+            self.find_entry.set_text(sel.strip())
+        self.find_entry.grab_focus()
+        self.find_entry.select_region(0, -1)
+
+    def close_find(self):
+        self.find_row.hide()
+        self.term.search_set_regex(None, 0)
+        self.term.unselect_all()
+        self.term.grab_focus()
+
+    def find(self, step, fresh=False):
+        text = self.find_entry.get_text()
+        if not text:
+            self.term.search_set_regex(None, 0)
+            self.find_info.set_text("")
+            return
+        flags = PCRE2_FLAGS | (0 if any(c.isupper() for c in text) else 0x8)  # caseless unless you type capitals
+        self.term.search_set_regex(Vte.Regex.new_for_search(GLib.Regex.escape_string(text, -1), -1, flags), 0)
+        self.term.search_set_wrap_around(True)
+        if fresh:
+            self.term.unselect_all()
+        found = self.term.search_find_previous() if step < 0 or fresh else self.term.search_find_next()
+        self.find_info.set_text("" if found else "not found")
+
+    def on_find_key(self, w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.close_find(); return True
+        if ev.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and ev.state & Gdk.ModifierType.SHIFT_MASK:
+            self.find(-1); return True
+        return False
 
     def running(self):
         """Name of the program running in this tab ("Claude Code", "npm"…), or None at a bare prompt."""
@@ -798,6 +912,7 @@ class App(Gtk.Window):
         self.favourites = []  # folders you open often
         self.agents = installed_agents()
         self.show_recap = True  # the one-line recap above each terminal
+        self.notify_on = self.sound_on = True  # pop-ups and sounds when a tab needs you or is done
         self.default_agent = None  # what + opens: None = plain shell, else a command like "claude"
         self.closing = False  # set while the window is being destroyed
         self.greeted = False  # the goose banner shows once, in the first tab
@@ -904,6 +1019,8 @@ class App(Gtk.Window):
         self.default_agent = agent if agent in [c for _, c in self.agents] else None
         self.mark_add_btn()
         self.show_recap = data.get("recap", True) is not False
+        self.notify_on = data.get("notifications", True) is not False
+        self.sound_on = data.get("sounds", True) is not False
         self.grid_mode = bool(data.get("grid"))
         self.mark_grid_btn()
         cur = data.get("current", 0)
@@ -921,6 +1038,7 @@ class App(Gtk.Window):
             "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note,
                       "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
             "recap": self.show_recap,
+            "notifications": self.notify_on, "sounds": self.sound_on,
             "favourites": self.favourites,
             "new_tab_agent": self.default_agent,
         }
@@ -1055,24 +1173,29 @@ class App(Gtk.Window):
             self.save_soon()
 
     def branch(self, tab, sid):
-        """New tab with a fork of this tab's Claude session: same context, separate future."""
+        """New tab with a fork of this tab's Claude Code or Codex session: same context, separate future."""
         if not sid:
             return
-        base = re.sub(r"^\W+", "", tab.label()) or "claude"  # drop Claude's spinner glyph
+        codex = tab.session_agent() == "Codex"
+        base = re.sub(r"^\W+", "", tab.label()) or ("codex" if codex else "claude")  # drop Claude's spinner glyph
         self.new_tab(tab.cwd(), name=f"{base} (branch)"[:60], color=tab.color,
-                     cmd=f"claude --resume {sid} --fork-session")
+                     cmd=f"codex fork {sid}" if codex else f"claude --resume {sid} --fork-session")
 
     def fav_menu(self):
         """Favourite folders: click one to open a new tab there."""
         menu = Gtk.Menu()
         home = os.path.expanduser("~")
 
-        def item(markup, fn, parent=menu, sensitive=True):
+        def item(markup, fn, parent=menu, sensitive=True, click_only=False):
             it = Gtk.MenuItem()
             lbl = Gtk.Label(xalign=0)
             lbl.set_markup(markup)
             it.add(lbl)
-            it.connect("activate", lambda *_: fn())
+            if click_only:  # an item with a submenu gets "activate" on hover too: only a real click opens it
+                it.connect("button-release-event",
+                           lambda w, ev: ev.button == 1 and (menu.popdown(), fn(), True)[-1])
+            else:
+                it.connect("activate", lambda *_: fn())
             it.set_sensitive(sensitive)
             parent.append(it)
             return it
@@ -1085,7 +1208,8 @@ class App(Gtk.Window):
             where = GLib.markup_escape_text(short(f))
             ok = os.path.isdir(f)
             fav = item(f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
-                       lambda f=f: self.new_tab(f, cmd=self.default_agent, inherit=False), sensitive=ok)
+                       lambda f=f: self.new_tab(f, cmd=self.default_agent, inherit=False), sensitive=ok,
+                       click_only=ok and bool(self.agents))
             if ok and self.agents:  # choose what to start there: shell, Claude Code, Codex…
                 sub = Gtk.Menu()
                 for label, cmd in [("Shell", None)] + self.agents:
@@ -1200,6 +1324,28 @@ class App(Gtk.Window):
         """Window X / Alt+F4: ask if anything is running. (Logout and Ctrl+C don't ask.)"""
         return not self.confirm_running(self._tabs, "Close window")
 
+    def pane_at(self, x_root, y_root):
+        """The grid square under the pointer."""
+        for t in self._tabs:
+            win = t.get_window()
+            if not (win and t.get_mapped()):
+                continue
+            _, ox, oy = win.get_origin()
+            a = t.get_allocation()
+            if ox + a.x <= x_root < ox + a.x + a.width and oy + a.y <= y_root < oy + a.y + a.height:
+                return t
+        return None
+
+    def swap(self, a, b):
+        i, j = self._tabs.index(a), self._tabs.index(b)
+        self._tabs[i], self._tabs[j] = b, a
+        self.strip.reorder_child(b.button, i)
+        self.strip.reorder_child(a.button, j)
+        if self.grid_mode:
+            self.layout()
+        self.renumber()
+        self.save_soon()
+
     def drag_tab_to(self, tab, x_root):
         """Live reorder: put the dragged tab in the slot under the pointer."""
         try:
@@ -1263,10 +1409,12 @@ class App(Gtk.Window):
             return  # you're already looking at it
         text, sound = NOTIFY[status]
         n = self._tabs.index(tab) + 1
-        spawn_quiet(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
-                     f"Tab {n}: {tab.label()}", f"Claude {text}"])
-        spawn_quiet(["canberra-gtk-play", "-i", sound])
-        self.set_urgency_hint(True)
+        if self.notify_on:
+            spawn_quiet(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
+                         f"Tab {n}: {tab.label()}", f"Claude {text}"])
+        if self.sound_on:
+            spawn_quiet(["canberra-gtk-play", "-i", sound])
+        self.set_urgency_hint(True)  # the dock still highlights the window
 
     # ---- keys ----
 
@@ -1307,6 +1455,22 @@ class App(Gtk.Window):
                 cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
             if k == Gdk.KEY_v and cur:
                 cur.term.paste_clipboard(); return True
+            if k == Gdk.KEY_f and cur:
+                cur.open_find(); return True
+            if k == Gdk.KEY_q:
+                self.close(); return True  # goes through delete-event, so it asks if anything is running
+            if k == Gdk.KEY_Page_Up and cur:
+                self.move_by(cur, -1); return True
+            if k == Gdk.KEY_Page_Down and cur:
+                self.move_by(cur, 1); return True
+        if mods == 0 and k == Gdk.KEY_F11:
+            if self.get_window().get_state() & Gdk.WindowState.FULLSCREEN:
+                self.unfullscreen()
+            else:
+                self.fullscreen()
+            return True
+        if mods == ctrl and k == Gdk.KEY_w and cur:
+            cur.request_close(); return True
         if mods == ctrl and k == Gdk.KEY_Tab:
             self.cycle(1); return True  # also keeps GTK's Ctrl+Tab focus move off the terminal
         if mods == cs and k in (Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Tab):  # Shift+Tab arrives as ISO_Left_Tab

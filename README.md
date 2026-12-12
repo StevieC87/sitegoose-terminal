@@ -18,6 +18,8 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 
 ![Grid view](docs/grid.png)
 
+![Branching a Claude session: the original on the left, the branch with the same context on the right](docs/branch.png)
+
 ## Works with
 
 | Tool | Working | Needs you | Done |

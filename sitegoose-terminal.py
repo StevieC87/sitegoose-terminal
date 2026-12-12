@@ -920,6 +920,9 @@ class App(Gtk.Window):
 
 
 def main():
+    # matches sitegoose-terminal.desktop, so the dock shows the goose icon for this window
+    GLib.set_prgname("sitegoose-terminal")
+    GLib.set_application_name("SiteGoose Terminal")
     os.makedirs(STATUS_DIR, exist_ok=True)
     App()
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, Gtk.main_quit)

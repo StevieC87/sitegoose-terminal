@@ -23,8 +23,9 @@ Exec=$DIR/sitegoose-terminal.py
 Icon=$DIR/goose.png
 Terminal=false
 Categories=System;TerminalEmulator;
-StartupWMClass=sitegoose-terminal.py
+StartupWMClass=sitegoose-terminal
 DESKTOP
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 echo "menu: added SiteGoose Terminal to your app menu"
 
 python3 "$DIR/install-hooks.py"

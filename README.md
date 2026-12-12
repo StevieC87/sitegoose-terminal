@@ -55,6 +55,8 @@ cd sitegoose-terminal
 
 Optional: the free [JetBrains Mono](https://www.jetbrains.com/lp/mono/) font (`sudo apt install fonts-jetbrains-mono`). Without it, your system's monospace font is used.
 
+Moved the folder? Run `./install.sh` again and it re-points the app menu and hooks to the new place.
+
 To remove: `./uninstall.sh`
 
 ## Keys

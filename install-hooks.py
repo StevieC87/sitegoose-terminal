@@ -27,17 +27,15 @@ def claude():
     if os.path.exists(CLAUDE):
         shutil.copy(CLAUDE, CLAUDE + ".bak-sitegoose")
     hooks = d.setdefault("hooks", {})
-    if remove:
-        for ev in list(hooks):
-            groups = [dict(g, hooks=[h for h in g.get("hooks", []) if not ours(h)]) for g in hooks[ev]]
-            hooks[ev] = [g for g in groups if g["hooks"]]
-            if not hooks[ev]:
-                del hooks[ev]
-    else:
+    # always take ours out first, so a moved folder gets its hooks re-pointed instead of skipped
+    for ev in list(hooks):
+        groups = [dict(g, hooks=[h for h in g.get("hooks", []) if not ours(h)]) for g in hooks[ev]]
+        hooks[ev] = [g for g in groups if g["hooks"]]
+        if not hooks[ev]:
+            del hooks[ev]
+    if not remove:
         for ev, matcher, arg in WANT:
             groups = hooks.setdefault(ev, [])
-            if any(ours(h) for g in groups for h in g.get("hooks", [])):
-                continue
             g = {"hooks": [{"type": "command", "command": f"{HOOK} {arg}", "timeout": 3}]}
             if matcher:
                 g["matcher"] = matcher
@@ -62,15 +60,21 @@ def codex():
             open(CODEX, "w").write("".join(l for l in lines if l not in mine))
             print("codex: notify removed")
         return
-    if mine:
+    want = f'notify = ["{HOOK}", "turn-done"]\n'
+    if mine == [want]:
         print("codex: already set")
+    elif mine:
+        # folder was moved: point the existing line at the new place
+        shutil.copy(CODEX, CODEX + ".bak-sitegoose")
+        open(CODEX, "w").write("".join(want if l in mine else l for l in lines))
+        print("codex: notify updated to", HOOK)
     elif any(l.startswith("notify") for l in lines):
         print("codex: you already have a notify = line in", CODEX, "- left it alone")
     else:
         if text:
             shutil.copy(CODEX, CODEX + ".bak-sitegoose")
         # a top-level key must come before any [table]
-        open(CODEX, "w").write(f'notify = ["{HOOK}", "turn-done"]\n' + text)
+        open(CODEX, "w").write(want + text)
         print("codex: notify added (backup: config.toml.bak-sitegoose)")
 
 

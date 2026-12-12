@@ -92,7 +92,7 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
   min-height: 0; min-width: 0; padding: 4px; border-radius: 4px;
 }}
 .ct-close {{ opacity: 0; }}
-.ct-tab:hover .ct-close, .ct-tab.active .ct-close {{ opacity: 1; }}
+.ct-tab:hover .ct-close, .ct-tab.active .ct-close, .ct-close:hover {{ opacity: 1; }}
 .ct-close:hover, .ct-add:hover {{ background: #33353a; color: #fff; }}
 .ct-add {{ padding: 6px 10px; margin-left: 2px; }}
 .ct-add.on {{ background: #33353a; color: #fff; }}
@@ -117,7 +117,8 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
              "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT", "AI_AGENT",
              "IMPECCABLE_SESSION_ID"}
 HERE = os.path.dirname(os.path.abspath(__file__))
-LOGO = os.path.join(HERE, "goose.png")
+LOGO = os.path.join(HERE, "goose.png")  # the picture the ASCII goose is drawn from
+ICON = os.path.join(HERE, "icon.png")  # the ASCII goose: app menu, dock and title bar
 _W, _O, _B, _D, _R = "\x1b[97m", "\x1b[38;5;214m", "\x1b[1m", "\x1b[2m", "\x1b[0m"
 _TEXT = {6: f"{_B}{_W}S I T E G O O S E", 7: f"{_B}{_O}T E R M I N A L",
          9: f"{_D}free from sitegoose.com", 10: f"{_D}Ctrl+Shift+T tab · Ctrl+Shift+G grid"}
@@ -167,23 +168,9 @@ def banner():
 
 
 def logo_pixbuf(size):
-    """The goose, with rounded corners, for the title bar."""
+    """The ASCII goose icon (already rounded) for the title bar."""
     try:
-        pb = GdkPixbuf.Pixbuf.new_from_file_at_size(LOGO, size, size).add_alpha(False, 0, 0, 0)
-        w, h, stride = pb.get_width(), pb.get_height(), pb.get_rowstride()
-        px = bytearray(pb.get_pixels())
-        r = size * 0.25
-        for y in range(h):
-            for x in range(w):
-                # distance outside the rounded corner -> transparent (1px soft edge)
-                cx = min(max(x + 0.5, r), w - r)
-                cy = min(max(y + 0.5, r), h - r)
-                d = math.hypot(x + 0.5 - cx, y + 0.5 - cy) - r
-                if d > -1:
-                    i = y * stride + x * 4 + 3
-                    px[i] = int(px[i] * max(0.0, min(1.0, -d)))
-        return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(px)), GdkPixbuf.Colorspace.RGB,
-                                               True, 8, w, h, stride)
+        return GdkPixbuf.Pixbuf.new_from_file_at_size(ICON, size, size)
     except Exception:
         return None
 
@@ -455,7 +442,9 @@ class Tab(Gtk.Box):
         self.press = None
         self.dragging = False
         self.rpress = False
-        self.button.add_events(Gdk.EventMask.BUTTON_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        # enter/leave too: without them the tab never gets :hover, so its X stays hidden until it's picked
+        self.button.add_events(Gdk.EventMask.BUTTON_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                               | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
         self.button.connect("button-press-event", self.on_click)
         self.button.connect("size-allocate", self.on_tab_size)
         self.button.connect("motion-notify-event", self.on_motion)
@@ -931,7 +920,7 @@ class App(Gtk.Window):
         super().__init__(title="SiteGoose Terminal")
         Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
         try:
-            self.set_icon_from_file(LOGO)
+            self.set_icon_from_file(ICON)
         except Exception:
             pass
         prov = Gtk.CssProvider()

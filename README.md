@@ -8,7 +8,8 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 
 ## What it does
 
-- **Status on every tab:** orange **working…** · blue **needs you** · green **done**
+- **Status on every tab:** a small dot (or the word, when the tab is wide): orange **working…** · blue **needs you** · green **done**
+- **Recap line:** above each terminal, the folder, your last request to Claude and when you sent it, plus a note you can type. Hover a tab to see it too
 - **A pop-up and a sound** when a tab you're not looking at needs you or finishes
 - **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize
 - **Branch a Claude session:** ▾ → *Branch Claude session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was

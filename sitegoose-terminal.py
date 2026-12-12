@@ -4,7 +4,7 @@
 Any program gets working/done from its output (moving = working, quiet = done).
 For exact status, each tab exports SITEGOOSE_TAB_ID and agent hooks (sitegoose-hook.sh)
 write working / waiting / done to $SITEGOOSE_TAB_DIR/<id>; the app polls those files.
-Status shows as a label + tint on the tab; your own tab colour (▾ menu) is the
+Status shows as a coloured dot (or word, if the tab is wide) on the tab; your own tab colour (▾ menu) is the
 bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
 saved to ~/.config/sitegoose-terminal/session.json.
 """
@@ -23,6 +23,8 @@ STATUSES = ("working", "waiting", "done")
 POLL_MS = 400
 AUTOSAVE_MS = 30000
 FONT = "JetBrains Mono 10.5"
+STATUS_COLORS = {"working": "#f5a623", "waiting": "#3b8beb", "done": "#2ecc71"}
+WORD_MIN_WIDTH = 300  # px; narrower tabs show only the status dot
 BADGE = {"working": "working…", "waiting": "needs you", "done": "done"}
 NOTIFY = {"waiting": ("needs your input", "message"), "done": ("is done", "complete")}
 
@@ -59,18 +61,11 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-num {{ color: #5f6268; font-size: 10px; }}
 .ct-tab.active .ct-num {{ color: #8b8e94; }}
 
-.ct-tab.ct-working {{ border-bottom-color: #f5a623; background: alpha(#f5a623, 0.13); }}
-.ct-tab.ct-waiting {{ border-bottom-color: #3b8beb; background: alpha(#3b8beb, 0.18); }}
-.ct-tab.ct-done    {{ border-bottom-color: #2ecc71; background: alpha(#2ecc71, 0.15); }}
-.ct-tab.active.ct-working {{ border-bottom-color: #f5a623; background: alpha(#f5a623, 0.22); color: #fff; }}
-.ct-tab.active.ct-waiting {{ border-bottom-color: #3b8beb; background: alpha(#3b8beb, 0.28); color: #fff; }}
-.ct-tab.active.ct-done    {{ border-bottom-color: #2ecc71; background: alpha(#2ecc71, 0.24); color: #fff; }}
 
 .ct-badge {{ font-size: 10px; font-weight: bold; padding: 1px 7px; border-radius: 9px; }}
 .ct-badge.b-working {{ background: #f5a623; color: #1a1a1a; }}
 .ct-badge.b-waiting {{ background: #3b8beb; color: #ffffff; }}
 .ct-badge.b-done    {{ background: #2ecc71; color: #1a1a1a; }}
-spinner {{ color: #f5a623; }}
 
 .ct-more {{
   background: none; border: none; box-shadow: none; color: #6b6e75;
@@ -80,6 +75,12 @@ spinner {{ color: #f5a623; }}
 .ct-more:hover {{ background: #33353a; color: #fff; }}
 .ct-edit {{ background: #2b2d31; color: #fff; border: none; box-shadow: none;
   min-height: 0; padding: 2px 6px; border-radius: 4px; }}
+
+.ct-recap {{ background: #18191c; border-bottom: 1px solid #26282c; min-height: 26px; }}
+.ct-recap label {{ color: #9a9da3; font-size: 11px; }}
+.ct-note {{ background: transparent; color: #e5c07b; border: none; box-shadow: none;
+  font-size: 11px; min-height: 0; padding: 2px 6px; }}
+.ct-note:focus {{ background: #26282c; }}
 
 .ct-close, .ct-add {{
   background: none; border: none; box-shadow: none; color: #6b6e75;
@@ -258,6 +259,17 @@ def installed_agents():
 AGENT_PATHS = {}  # command -> full path, so a tab can start it even if its PATH lacks the folder
 
 
+def time_ago(t):
+    s = max(0, time.time() - (t or 0))
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)} min ago"
+    if s < 86400:
+        return f"{int(s // 3600)} h ago"
+    return f"{int(s // 86400)} d ago"
+
+
 def status_dir():
     """Create the status folder, and refuse one that another user owns or could write to."""
     os.makedirs(STATUS_DIR, mode=0o700, exist_ok=True)
@@ -278,8 +290,8 @@ def spawn_quiet(argv):
 
 
 class Tab(Gtk.Box):
-    def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None):
-        super().__init__()
+    def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None, note=None, recap=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.app = app
         self.id = uuid.uuid4().hex[:12]
         self.status_file = os.path.join(STATUS_DIR, self.id)
@@ -293,6 +305,12 @@ class Tab(Gtk.Box):
         self.pid = None
         self.color = None
         self.name = name  # your own name; overrides the terminal title
+        self.note = note  # your own reminder for this tab
+        recap = recap if isinstance(recap, dict) else {}
+        self.last_prompt = recap.get("prompt") if isinstance(recap.get("prompt"), str) else None
+        self.prompt_time = recap.get("time") if isinstance(recap.get("time"), (int, float)) else 0
+        self.prompt_mtime = 0
+        self.recap_tick = 0
         self.auto_title = "shell"
         self.num_text = ""
         self.color_css = Gtk.CssProvider()
@@ -321,8 +339,28 @@ class Tab(Gtk.Box):
         self.get_style_context().add_class("ct-pane")
         sb = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL,
                            adjustment=self.term.get_vadjustment())
-        self.pack_start(self.term, True, True, 0)
-        self.pack_start(sb, False, False, 0)
+        # recap line: folder · your last request · when, plus a note you can type
+        self.recap = Gtk.Label(xalign=0, hexpand=True)
+        self.recap.set_ellipsize(Pango.EllipsizeMode.END)
+        self.recap.set_margin_start(12)
+        self.note_entry = Gtk.Entry(has_frame=False, width_chars=26, text=note or "",
+                                    placeholder_text="✎ add a note for this tab")
+        self.note_entry.get_style_context().add_class("ct-note")
+        self.note_entry.set_margin_end(8)
+        self.note_entry.connect("activate", lambda *_: (self.save_note(), self.term.grab_focus()))
+        self.note_entry.connect("focus-out-event", lambda *_: self.save_note() or False)
+        self.recap_row = Gtk.Box(spacing=8)
+        self.recap_row.get_style_context().add_class("ct-recap")
+        self.recap_row.pack_start(self.recap, True, True, 0)
+        self.recap_row.pack_start(self.note_entry, False, False, 0)
+        self.recap.show()
+        self.note_entry.show()
+        self.recap_row.set_no_show_all(True)  # the row itself follows the "Show recap line" setting
+        body = Gtk.Box()
+        body.pack_start(self.term, True, True, 0)
+        body.pack_start(sb, False, False, 0)
+        self.pack_start(self.recap_row, False, False, 0)
+        self.pack_start(body, True, True, 0)
 
         # the tab button in the title bar
         self.num = Gtk.Label()
@@ -349,15 +387,15 @@ class Tab(Gtk.Box):
         self.title_stack.add_named(self.title, "label")
         self.title_stack.add_named(self.edit, "edit")
         inner.pack_start(self.title_stack, True, True, 0)
-        # status you can read: spinner + word, only while Claude has a status
-        self.spinner = Gtk.Spinner()
-        self.badge = Gtk.Label()
+        # status: a coloured dot; the word only when the tab is wide enough to fit it
+        self.dot = Gtk.Label()
+        self.dot.set_no_show_all(True)
+        self.badge = Gtk.Label(valign=Gtk.Align.CENTER)
         self.badge.get_style_context().add_class("ct-badge")
-        self.badge_box = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
-        self.badge_box.pack_start(self.spinner, False, False, 0)
-        self.badge_box.pack_start(self.badge, False, False, 0)
-        self.badge_box.set_no_show_all(True)
-        inner.pack_start(self.badge_box, False, False, 0)
+        self.badge.set_no_show_all(True)
+        inner.pack_start(self.dot, False, False, 0)
+        inner.pack_start(self.badge, False, False, 0)
+        self.wide = False
         self.more = Gtk.Button.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU)
         self.more.get_style_context().add_class("ct-more")
         self.more.set_valign(Gtk.Align.CENTER)
@@ -368,13 +406,14 @@ class Tab(Gtk.Box):
         self.button = Gtk.EventBox()
         self.button.add(inner)
         self.button.get_style_context().add_class("ct-tab")
-        self.button.set_tooltip_text("Double-click to rename · ▾ or right-click for options · drag to move")
+        self.button.set_tooltip_text(name or "shell")
         # drag: reorders tabs, or moves the window when it's the only tab
         self.press = None
         self.dragging = False
         self.rpress = False
         self.button.add_events(Gdk.EventMask.BUTTON_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
         self.button.connect("button-press-event", self.on_click)
+        self.button.connect("size-allocate", self.on_tab_size)
         self.button.connect("motion-notify-event", self.on_motion)
         self.button.connect("button-release-event", self.on_release)
         self.button.show_all()
@@ -484,6 +523,11 @@ class Tab(Gtk.Box):
         menu.append(Gtk.SeparatorMenuItem())
         add("Close other tabs", lambda: self.app.close_others(self)).set_sensitive(n > 1)
         add("Close tab", self.close)
+        menu.append(Gtk.SeparatorMenuItem())
+        recap = Gtk.CheckMenuItem(label="Show recap line (last request + note)")
+        recap.set_active(self.app.show_recap)
+        recap.connect("toggled", lambda r: self.app.set_show_recap(r.get_active()))
+        menu.append(recap)
         menu.show_all()
         menu.attach_to_widget(self.button, None)
         if ev:
@@ -550,15 +594,18 @@ class Tab(Gtk.Box):
             if not self.name:
                 self.title.set_text(t)
 
+    def on_tab_size(self, w, alloc):
+        wide = alloc.width >= WORD_MIN_WIDTH
+        if wide != self.wide:
+            self.wide = wide
+            GLib.idle_add(lambda: self.set_status(self.status) or False)  # not during allocation
+
     def set_status(self, status):
         if status:
+            self.dot.set_markup(f'<span foreground="{STATUS_COLORS[status]}">●</span>')
             self.badge.set_text(BADGE[status])
-            self.badge_box.show()
-            self.badge.show()
-        else:
-            self.badge_box.hide()
-        self.spinner.set_visible(status == "working")
-        (self.spinner.start if status == "working" else self.spinner.stop)()
+        self.dot.set_visible(bool(status) and not self.wide)
+        self.badge.set_visible(bool(status) and self.wide)
         for w in (self.badge, ):
             ctx = w.get_style_context()
             for s in STATUSES:
@@ -622,8 +669,53 @@ class Tab(Gtk.Box):
             pass
         return self.file_status if self.file_status in STATUSES else None
 
+    def read_prompt(self):
+        """Your last request, as saved by the Claude hook. True if it changed."""
+        try:
+            st = os.stat(self.status_file + ".prompt")
+            if st.st_mtime_ns == self.prompt_mtime:
+                return False
+            self.prompt_mtime = st.st_mtime_ns
+            with open(self.status_file + ".prompt") as f:
+                text = f.read(400).strip()
+            if text:
+                self.last_prompt, self.prompt_time = text, st.st_mtime
+                return True
+        except Exception:
+            pass
+        return False
+
+    def save_note(self):
+        note = self.note_entry.get_text().strip() or None
+        if note != self.note:
+            self.note = note
+            self.update_recap()
+            self.app.save_soon()
+
+    def update_recap(self):
+        home = os.path.expanduser("~")
+        cwd = self.cwd() or ""
+        where = "~" + cwd[len(home):] if cwd == home or cwd.startswith(home + "/") else cwd
+        esc = GLib.markup_escape_text
+        parts = [f"<span alpha='60%'>{esc(where)}</span>"] if where else []
+        if self.last_prompt:
+            parts.append(f"you asked: <b>{esc(self.last_prompt)}</b> "
+                         f"<span alpha='60%'>· {time_ago(self.prompt_time)}</span>")
+        self.recap.set_markup("   ".join(parts))
+        tip = [self.label()]
+        if where:
+            tip.append(where)
+        if self.last_prompt:
+            tip.append(f"You asked ({time_ago(self.prompt_time)}): {self.last_prompt[:200]}")
+        if self.note:
+            tip.append(f"Note: {self.note}")
+        self.button.set_tooltip_text("\n".join(tip))
+
     def poll(self):
         self.detect()
+        self.recap_tick += 1
+        if self.read_prompt() or self.recap_tick % 25 == 1:  # every ~10 s for folder and "x min ago"
+            self.update_recap()
         hooked = self.read_file()
         if hooked:
             self.gen = None  # a full hook (Claude) owns the status; drop detection meanwhile
@@ -646,7 +738,7 @@ class Tab(Gtk.Box):
             return None
 
     def kill(self):
-        for path in (self.status_file, self.status_file + ".session"):
+        for path in (self.status_file, self.status_file + ".session", self.status_file + ".prompt"):
             try:
                 os.unlink(path)
             except Exception:
@@ -681,6 +773,7 @@ class App(Gtk.Window):
         self.scale = 1.0
         self.favourites = []  # folders you open often
         self.agents = installed_agents()
+        self.show_recap = True  # the one-line recap above each terminal
         self.default_agent = None  # what + opens: None = plain shell, else a command like "claude"
         self.closing = False  # set while the window is being destroyed
         self.greeted = False  # the goose banner shows once, in the first tab
@@ -774,8 +867,10 @@ class App(Gtk.Window):
             if color not in [c for _, c in TAB_COLORS]:
                 color = None
             name = t.get("name")
+            note = t.get("note")
             self.new_tab(cwd, name=name[:200] if isinstance(name, str) and name else None,
-                         color=color, save=False)
+                         color=color, save=False, note=note[:300] if isinstance(note, str) and note else None,
+                         recap=t.get("recap"))
         if not self._tabs:
             self.new_tab(os.getcwd(), save=False)
         favs = data.get("favourites")
@@ -783,6 +878,7 @@ class App(Gtk.Window):
         agent = data.get("new_tab_agent")
         self.default_agent = agent if agent in [c for _, c in self.agents] else None
         self.mark_add_btn()
+        self.show_recap = data.get("recap", True) is not False
         self.grid_mode = bool(data.get("grid"))
         self.mark_grid_btn()
         cur = data.get("current", 0)
@@ -797,7 +893,9 @@ class App(Gtk.Window):
         data = {
             "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
             "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
-            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd()} for t in self._tabs],
+            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note,
+                      "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
+            "recap": self.show_recap,
             "favourites": self.favourites,
             "new_tab_agent": self.default_agent,
         }
@@ -898,13 +996,14 @@ class App(Gtk.Window):
                 ctx = w.get_style_context()
                 (ctx.add_class if t is self.cur else ctx.remove_class)("active")
 
-    def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None):
+    def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None, note=None, recap=None):
         if cmd in AGENT_PATHS:  # an AI tool: start it by full path (the shell still sets up node etc.)
             cmd = shlex.quote(AGENT_PATHS[cmd])
         cwd = cwd or (self.cur and self.cur.cwd())
         if not (cwd and os.path.isdir(cwd)):  # e.g. the folder was deleted: "/x (deleted)"
             cwd = os.path.expanduser("~")
-        tab = Tab(self, cwd, name, color, greet=not self.greeted, cmd=cmd)
+        tab = Tab(self, cwd, name, color, greet=not self.greeted, cmd=cmd, note=note, recap=recap)
+        tab.recap_row.set_visible(self.show_recap)
         self.greeted = True
         tab.show_all()
         self.strip.pack_start(tab.button, True, True, 0)
@@ -979,6 +1078,12 @@ class App(Gtk.Window):
         menu.show_all()
         menu.attach_to_widget(self.fav_btn, None)
         menu.popup_at_widget(self.fav_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def set_show_recap(self, on):
+        self.show_recap = on
+        for t in self._tabs:
+            t.recap_row.set_visible(on)
+        self.save_soon()
 
     def agent_name(self, cmd):
         return next((n for n, c in self.agents if c == cmd), "Shell")

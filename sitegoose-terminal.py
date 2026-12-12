@@ -947,6 +947,7 @@ class App(Gtk.Window):
         self.scale = 1.0
         self.favourites = []  # folders you open often
         self.fav_colors = {}  # a favourite's tab colour: its tabs always open in it
+        self.snippets = []  # saved text you paste often: [{"title": ..., "text": ...}]
         self.agents = installed_agents()
         self.show_recap = True  # the one-line recap above each terminal
         self.notify_on = self.sound_on = True  # pop-ups and sounds when a tab needs you or is done
@@ -971,6 +972,10 @@ class App(Gtk.Window):
         self.fav_btn.get_style_context().add_class("ct-add")
         self.fav_btn.set_tooltip_text("Favourite folders: open a new tab there")
         self.fav_btn.connect("clicked", lambda *_: self.fav_menu())
+        self.snip_btn = Gtk.Button.new_from_icon_name("edit-paste-symbolic", Gtk.IconSize.MENU)
+        self.snip_btn.get_style_context().add_class("ct-add")
+        self.snip_btn.set_tooltip_text("Snippets: paste saved text into this tab")
+        self.snip_btn.connect("clicked", lambda *_: self.snip_menu())
         self.grid_btn = Gtk.Button.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.MENU)
         self.grid_btn.get_style_context().add_class("ct-add")
         self.grid_btn.set_tooltip_text("Show all tabs side by side (Ctrl+Shift+G)")
@@ -987,6 +992,7 @@ class App(Gtk.Window):
         bar.pack_start(add, False, False, 0)
         bar.pack_start(self.new_btn, False, False, 0)
         bar.pack_start(self.fav_btn, False, False, 0)
+        bar.pack_start(self.snip_btn, False, False, 0)
         bar.pack_start(self.grid_btn, False, False, 0)
         grip = Gtk.Box()  # empty title-bar space: grab here to move the window
         grip.set_size_request(48, -1)
@@ -1056,6 +1062,10 @@ class App(Gtk.Window):
         cols = data.get("favourite_colours")
         self.fav_colors = {f: c for f, c in cols.items() if f in self.favourites and c in [h for _, h in TAB_COLORS]} \
             if isinstance(cols, dict) else {}
+        snips = data.get("snippets")
+        self.snippets = [{"title": s["title"], "text": s["text"]} for s in snips
+                         if isinstance(s, dict) and isinstance(s.get("title"), str) and isinstance(s.get("text"), str)
+                         ][:100] if isinstance(snips, list) else []
         agent = data.get("new_tab_agent")
         self.default_agent = agent if agent in [c for _, c in self.agents] else None
         self.mark_add_btn()
@@ -1080,7 +1090,7 @@ class App(Gtk.Window):
                       "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
             "recap": self.show_recap,
             "notifications": self.notify_on, "sounds": self.sound_on,
-            "favourites": self.favourites, "favourite_colours": self.fav_colors,
+            "favourites": self.favourites, "favourite_colours": self.fav_colors, "snippets": self.snippets,
             "new_tab_agent": self.default_agent,
         }
         try:
@@ -1298,6 +1308,87 @@ class App(Gtk.Window):
         menu.show_all()
         menu.attach_to_widget(self.fav_btn, None)
         menu.popup_at_widget(self.fav_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def snip_menu(self):
+        """Snippets: click one to paste it into the current tab (no Enter, so you can check it first)."""
+        menu = Gtk.Menu()
+
+        def item(markup, fn, parent=menu, sensitive=True, tip=None):
+            it = Gtk.MenuItem()
+            lbl = Gtk.Label(xalign=0)
+            lbl.set_markup(markup)
+            it.add(lbl)
+            it.connect("activate", lambda *_: fn())
+            it.set_sensitive(sensitive)
+            if tip:
+                it.set_tooltip_text(tip)
+            parent.append(it)
+            return it
+
+        for s in self.snippets:
+            item(GLib.markup_escape_text(s["title"]), lambda s=s: self.paste_snippet(s), tip=s["text"],
+                 sensitive=bool(self.cur))
+        if not self.snippets:
+            item("<span alpha='55%'>No snippets yet</span>", lambda: None, sensitive=False)
+        menu.append(Gtk.SeparatorMenuItem())
+        item("Add snippet…", lambda: self.edit_snippet(None))
+        if self.snippets:
+            edit, remove = Gtk.Menu(), Gtk.Menu()
+            for s in self.snippets:
+                title = GLib.markup_escape_text(s["title"])
+                item(title, lambda s=s: self.edit_snippet(s), edit)
+                item(title, lambda s=s: self.remove_snippet(s), remove)
+            item("Edit", lambda: None).set_submenu(edit)
+            item("Remove", lambda: None).set_submenu(remove)
+        menu.show_all()
+        menu.attach_to_widget(self.snip_btn, None)
+        menu.popup_at_widget(self.snip_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def paste_snippet(self, s):
+        if self.cur:
+            self.cur.term.paste_text(s["text"])
+            self.cur.term.grab_focus()
+
+    def edit_snippet(self, s):
+        """Add (s is None) or change a snippet: a title and the text to paste."""
+        dlg = Gtk.Dialog(title="Edit snippet" if s else "Add snippet", transient_for=self, modal=True)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.ACCEPT)
+        dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+        dlg.set_default_size(460, -1)
+        box = dlg.get_content_area()
+        box.set_spacing(6)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{side}")(12)
+        title = Gtk.Entry(placeholder_text="Title, e.g. Push to GitHub", activates_default=True)
+        title.set_text(s["title"] if s else "")
+        text = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, monospace=True)
+        text.get_buffer().set_text(s["text"] if s else "")
+        scroll = Gtk.ScrolledWindow(min_content_height=120)
+        scroll.add(text)
+        box.pack_start(Gtk.Label(label="Title", xalign=0), False, False, 0)
+        box.pack_start(title, False, False, 0)
+        box.pack_start(Gtk.Label(label="Text to paste", xalign=0), False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        dlg.show_all()
+        while dlg.run() == Gtk.ResponseType.ACCEPT:
+            buf = text.get_buffer()
+            t = title.get_text().strip()
+            body = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if not t or not body.strip():
+                continue  # both are needed
+            if s:
+                s["title"], s["text"] = t, body
+            else:
+                self.snippets.append({"title": t, "text": body})
+            self.save_soon()
+            break
+        dlg.destroy()
+
+    def remove_snippet(self, s):
+        if s in self.snippets:
+            self.snippets.remove(s)
+            self.save_soon()
 
     def set_show_recap(self, on):
         self.show_recap = on

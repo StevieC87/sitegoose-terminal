@@ -3,6 +3,21 @@
 The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
 version is out. Each release's notes are its section below.
 
+## 1.2 (13 December 2026)
+
+- **Your Claude and Codex conversations come back.** Close the app or restart your computer, and each tab
+  reopens the Claude Code or Codex session that was running in it, right where you left off. Turn it off in the
+  tab ▾ menu.
+- **See how full each session's context is.** The recap line shows it, e.g. *110k context* for Claude, or
+  *45% context* for Codex, so you know when it's time for a fresh session.
+- **Approve from the pop-up.** When Claude asks permission in a tab you're not looking at, the pop-up has an
+  Approve button. It only answers if that same question is still on screen.
+- **Reorder snippets with arrows.** The snippets button opens a panel that stays open: ▲ ▼ to move a snippet
+  (and its Ctrl+Shift number), ✎ to edit, ✕ to remove.
+- **Ctrl+click works on paths split over two lines.** Claude breaks long file paths onto the next line; clicking
+  either half now opens the whole path.
+- **Ideas or problems?** The tab ▾ menu has a link to tell us on GitHub.
+
 ## 1.1.1 (13 December 2026)
 
 - **Codex tabs keep their green "done".** Switching to another tab or square, clicking in a Codex pane or

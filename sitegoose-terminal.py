@@ -142,7 +142,7 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # this copy's version; a GitHub release tagged higher (v1.2…) shows the Update button. Bump it,
 # add the CHANGELOG.md entry and publish the release together (README, "Releasing").
-VERSION = "1.1.1"
+VERSION = "1.2"
 REPO = "StevieC87/sitegoose-terminal"
 UPDATE_EVERY_S = 86400  # once a day, and 15 s after start
 # what the terminal sends a program on its own: focus in / out, and mouse clicks and wheel (SGR or X10)
@@ -308,6 +308,7 @@ def installed_agents():
 
 
 AGENT_PATHS = {}  # command -> full path, so a tab can start it even if its PATH lacks the folder
+SESSION_ID = r"[A-Za-z0-9-]{8,64}"  # a Claude / Codex session id, checked before it goes into a command
 
 
 def time_ago(t):
@@ -349,7 +350,8 @@ def paste_paths(term, uris):
 
 
 class Tab(Gtk.Box):
-    def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None, note=None, recap=None):
+    def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None, note=None, recap=None,
+                 resume=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.app = app
         self.id = uuid.uuid4().hex[:12]
@@ -375,6 +377,12 @@ class Tab(Gtk.Box):
         self.prompt_time = recap.get("time") if isinstance(recap.get("time"), (int, float)) else 0
         self.prompt_mtime = 0
         self.recap_tick = 0
+        # the session this tab was reopened with: stands in until the hook reports one (it only
+        # does on your first request, so a tab restarted twice without typing still has it)
+        self.resume = resume
+        self.saved_sid = None
+        self.usage = None  # "110k context" (Claude) or "45% context" (Codex), from the tool's own log
+        self.usage_src = None  # (session id, log file, its mtime)
         self.auto_title = "shell"
         self.num_text = ""
         self.color_css = Gtk.CssProvider()
@@ -715,6 +723,7 @@ class Tab(Gtk.Box):
         recap.connect("toggled", lambda r: self.app.set_show_recap(r.get_active()))
         menu.append(recap)
         for label, attr in (("Pop-up notifications", "notify_on"), ("Sounds", "sound_on"),
+                            ("Bring back Claude / Codex sessions on restart", "resume_on"),
                             (f"Check for updates  (you have {VERSION})", "update_on")):
             chk = Gtk.CheckMenuItem(label=label)
             chk.set_active(getattr(self.app, attr))
@@ -866,6 +875,10 @@ class Tab(Gtk.Box):
                 self.mtime = st.st_mtime_ns
                 with open(self.status_file) as f:
                     self.file_status = f.read(32).strip() or None
+                sid = self.session_id()
+                if sid != self.saved_sid:  # a new session: keep session.json up to date for a crash
+                    self.saved_sid = sid
+                    self.app.save_soon()
                 if self.file_status == "turn-done":  # one-off "finished" event (Codex)
                     self.gen, self.busy_since, self.worked = "done", None, 99
                 if self.file_status == "failed":  # the hook saved the error's kind beside it
@@ -875,6 +888,8 @@ class Tab(Gtk.Box):
                     except Exception:
                         self.error_kind = None
         except FileNotFoundError:
+            if self.mtime:
+                self.resume = None  # the session ended (the hook cleared it)
             self.file_status, self.mtime = None, 0
         except Exception:
             pass
@@ -913,12 +928,16 @@ class Tab(Gtk.Box):
         if self.last_prompt:
             parts.append(f"you asked: <b>{esc(self.last_prompt)}</b> "
                          f"<span alpha='60%'>· {time_ago(self.prompt_time)}</span>")
+        if self.usage:
+            parts.append(f"<span alpha='60%'>{esc(self.usage)}</span>")
         self.recap.set_markup("   ".join(parts))
         tip = [self.label()]
         if where:
             tip.append(where)
         if self.last_prompt:
             tip.append(f"You asked ({time_ago(self.prompt_time)}): {self.last_prompt[:200]}")
+        if self.usage:
+            tip.append(f"Context: {self.usage.split()[0]} used")
         if self.note:
             tip.append(f"Note: {self.note}")
         self.button.set_tooltip_text("\n".join(tip))
@@ -927,6 +946,7 @@ class Tab(Gtk.Box):
         self.detect()
         self.recap_tick += 1
         if self.read_prompt() or self.recap_tick % 25 == 1:  # every ~10 s for folder and "x min ago"
+            self.read_usage()
             self.update_recap()
         hooked = self.read_file()
         if hooked:
@@ -937,6 +957,8 @@ class Tab(Gtk.Box):
         if status != self.status:
             self.status = status
             self.set_status(status)
+            if self.read_usage():
+                self.update_recap()
             # detected "done" only pings after real work, not after every short command
             if status in ("waiting", "failed", "stuck") or (
                     status == "done" and (hooked == "done" or self.worked >= 5)):
@@ -949,20 +971,85 @@ class Tab(Gtk.Box):
             with open(self.status_file + ".agent") as f:
                 return "Codex" if f.read(20).strip() == "codex" else "Claude"
         except Exception:
-            return "Claude"
+            return "Codex" if self.resume and self.resume["agent"] == "codex" else "Claude"
 
     def session_id(self):
         """The Claude Code / Codex session running in this tab, as recorded by the hook."""
         try:
             with open(self.status_file + ".session") as f:
                 sid = f.read(100).strip()
-            return sid if re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid) else None
+            return sid if re.fullmatch(SESSION_ID, sid) else None
         except Exception:
-            return None
+            return self.resume["id"] if self.resume else None
+
+    def resume_info(self):
+        """What to reopen this tab with next time: only while Claude or Codex is running in it."""
+        sid, agent = self.session_id(), self.session_agent()
+        if sid and self.running() == ("Codex" if agent == "Codex" else "Claude Code"):
+            return {"agent": agent.lower(), "id": sid}
+        return None
+
+    def read_usage(self):
+        """How full the session's context is, from the tool's own log. True if it changed."""
+        sid, old = self.session_id(), self.usage
+        if not sid:
+            self.usage = None
+            return old is not None
+        codex = self.session_agent() == "Codex"
+        path = self.usage_src[1] if self.usage_src and self.usage_src[0] == sid else None
+        if not path:
+            self.usage = None  # a new session: don't show the last one's number meanwhile
+            home = os.path.expanduser("~")
+            found = glob.glob(f"{home}/.codex/sessions/*/*/*/rollout-*-{sid}.jsonl" if codex
+                              else f"{home}/.claude/projects/*/{sid}.jsonl")
+            if not found:
+                return self.usage != old  # not written yet; look again next time
+            path = found[0]
+        try:
+            st = os.stat(path)
+            if self.usage_src == (sid, path, st.st_mtime_ns):
+                return False
+            self.usage_src = (sid, path, st.st_mtime_ns)
+            with open(path, "rb") as f:
+                f.seek(max(0, st.st_size - 256 * 1024))  # the newest lines are enough
+                lines = f.read().decode(errors="replace").splitlines()
+        except Exception:
+            return False
+        for line in reversed(lines):
+            try:
+                d = json.loads(line)
+                if codex:
+                    info = d["payload"]["info"] if d.get("payload", {}).get("type") == "token_count" else None
+                    if info and info.get("model_context_window"):
+                        used = info["last_token_usage"]["total_tokens"] / info["model_context_window"]
+                        self.usage = f"{min(100, round(used * 100))}% context"
+                        break
+                elif d.get("type") == "assistant" and not d.get("isSidechain"):
+                    u = d["message"]["usage"]
+                    n = u["input_tokens"] + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+                    self.usage = (f"{n / 1e6:.1f}M" if n >= 1e6 else f"{round(n / 1000)}k") + " context"
+                    break
+            except Exception:
+                continue
+        return self.usage != old
+
+    def wait_info(self):
+        """Why Claude is waiting ("permission_prompt" or "elicitation_dialog") and when it said so."""
+        try:
+            with open(self.status_file + ".wait") as f:
+                return f.read(40).strip(), os.fstat(f.fileno()).st_mtime_ns
+        except Exception:
+            return None, 0
+
+    def approve(self, wait):
+        """Approve from the pop-up: Enter picks Claude's highlighted "Yes". Only if that very prompt is
+        still up, so a prompt you already answered can't send a half-typed line instead."""
+        if self.read_file() == "waiting" and self.wait_info() == wait:
+            self.term.feed_child(b"\r")
 
     def kill(self):
-        for path in (self.status_file, self.status_file + ".session", self.status_file + ".prompt",
-                     self.status_file + ".error"):
+        for path in [self.status_file] + [self.status_file + x for x in
+                                          (".session", ".prompt", ".error", ".agent", ".wait")]:
             try:
                 os.unlink(path)
             except Exception:
@@ -1107,6 +1194,7 @@ class App(Gtk.Window):
         self.agents = installed_agents()
         self.show_recap = True  # the one-line recap above each terminal
         self.notify_on = self.sound_on = True  # pop-ups and sounds when a tab needs you or is done
+        self.resume_on = True  # reopen each tab's Claude / Codex conversation on restart
         self.update_on = True  # ask GitHub once a day whether a newer version is out
         self.update = None  # (tag, notes, page) of a newer release, once one is found
         self.default_agent = None  # what + opens: None = plain shell, else a command like "claude"
@@ -1301,6 +1389,7 @@ class App(Gtk.Window):
             self.scale = min(3.0, max(0.5, float(data.get("scale", 1.0))))
         except Exception:
             pass
+        self.resume_on = data.get("resume_sessions", True) is not False
         tabs = data.get("tabs")
         for t in tabs if isinstance(tabs, list) else []:
             if not isinstance(t, dict):
@@ -1313,9 +1402,17 @@ class App(Gtk.Window):
                 color = None
             name = t.get("name")
             note = t.get("note")
+            r = t.get("resume")
+            if not (self.resume_on and isinstance(r, dict) and r.get("agent") in ("claude", "codex")
+                    and re.fullmatch(SESSION_ID, str(r.get("id")))):
+                r = None
+            cmd = None
+            if r:  # its Claude / Codex conversation comes back; quitting it leaves you in the shell
+                tool = shlex.quote(AGENT_PATHS.get(r["agent"], r["agent"]))
+                cmd = f"{tool} resume {r['id']}" if r["agent"] == "codex" else f"{tool} --resume {r['id']}"
             self.new_tab(cwd, inherit=False, name=name[:200] if isinstance(name, str) and name else None,
                          color=color, save=False, note=note[:300] if isinstance(note, str) and note else None,
-                         recap=t.get("recap"))
+                         recap=t.get("recap"), cmd=cmd, resume=r)
             self._tabs[-1].in_grid = t.get("grid", True) is not False
         if not self._tabs:
             self.new_tab(os.getcwd(), save=False, inherit=False)
@@ -1350,9 +1447,11 @@ class App(Gtk.Window):
             "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
             "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
             "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note, "grid": t.in_grid,
-                      "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
+                      "recap": {"prompt": t.last_prompt, "time": t.prompt_time}, "resume": t.resume_info()}
+                     for t in self._tabs],
             "recap": self.show_recap,
             "notifications": self.notify_on, "sounds": self.sound_on, "update_check": self.update_on,
+            "resume_sessions": self.resume_on,
             "favourites": self.favourites, "favourite_colours": self.fav_colors, "snippets": self.snippets,
             "new_tab_agent": self.default_agent,
         }
@@ -1470,7 +1569,7 @@ class App(Gtk.Window):
                 (ctx.add_class if t is self.cur else ctx.remove_class)("active")
 
     def new_tab(self, cwd=None, name=None, color=None, save=True, cmd=None, note=None, recap=None,
-                inherit=True):
+                inherit=True, resume=None):
         """inherit: a tab opened from the current one gets its colour (not restored/favourite tabs)."""
         if color is None and inherit and self.cur:
             color = self.cur.color
@@ -1479,7 +1578,7 @@ class App(Gtk.Window):
         cwd = cwd or (self.cur and self.cur.cwd())
         if not (cwd and os.path.isdir(cwd)):  # e.g. the folder was deleted: "/x (deleted)"
             cwd = os.path.expanduser("~")
-        tab = Tab(self, cwd, name, color, greet=not self.greeted, cmd=cmd, note=note, recap=recap)
+        tab = Tab(self, cwd, name, color, greet=not self.greeted, cmd=cmd, note=note, recap=recap, resume=resume)
         tab.recap_row.set_visible(self.show_recap)
         self.greeted = True
         tab.show_all()
@@ -1933,6 +2032,9 @@ class App(Gtk.Window):
         if status == "failed":
             text = f"stopped: {ERROR_WORDS.get(tab.error_kind, 'an API error')}. Type to carry on"
         n = self._tabs.index(tab) + 1
+        wait = tab.wait_info()
+        # Approve only for a permission prompt; a question from Claude needs you to read it
+        approve = status == "waiting" and wait[0] == "permission_prompt" and tab.session_agent() == "Claude"
         if self.notify_on:
             # clicking the pop-up brings this tab up and flashes it
             try:
@@ -1941,8 +2043,9 @@ class App(Gtk.Window):
                                                       | Gio.SubprocessFlags.STDERR_PIPE)
                 launcher.setenv("G_MESSAGES_DEBUG", "all", True)
                 p = launcher.spawnv(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
-                                     "-A", "default=Show tab", f"Tab {n}: {tab.label()}", f"Claude {text}"])
-                p.communicate_utf8_async(None, None, lambda p, res: self.on_notify_reply(tab, p, res))
+                                     "-A", "default=Show tab"] + (["-A", "approve=Approve"] if approve else [])
+                                    + [f"Tab {n}: {tab.label()}", f"Claude {text}"])
+                p.communicate_utf8_async(None, None, lambda p, res: self.on_notify_reply(tab, p, res, wait))
             except GLib.Error:
                 pass
         if self.sound_on:
@@ -1956,13 +2059,19 @@ class App(Gtk.Window):
             if t:
                 t.pinged.clear()
 
-    def on_notify_reply(self, tab, p, res):
+    def on_notify_reply(self, tab, p, res, wait):
         try:
             _, out, err = p.communicate_utf8_finish(res)
         except GLib.Error:
             return
         # its debug lines (switched on in notify) share stdout with the action name
-        if "default" not in (out or "").splitlines() or self.closing or tab not in self._tabs:
+        actions = (out or "").splitlines()
+        if self.closing or tab not in self._tabs:
+            return
+        if "approve" in actions:
+            tab.approve(wait)  # stays where you are
+            return
+        if "default" not in actions:
             return
         # On Wayland a window may only come to the front with the token from your click; notify-send
         # only reports it in its debug output. Without one (X11, older desktops) present() still works.

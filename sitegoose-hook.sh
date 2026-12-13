@@ -10,6 +10,11 @@ if [ "$1" = failed ]; then
   err=$(printf '%s' "$input" | grep -o '"error" *: *"[a-z_]*"' | head -1 | sed 's/.*"\([a-z_]*\)"$/\1/')
   printf '%s' "${err:-unknown}" > "$f.error"
 fi
+# why it waits (permission_prompt or elicitation_dialog): only a permission prompt gets an Approve button
+if [ "$1" = waiting ]; then
+  kind=$(printf '%s' "$input" | grep -o '"notification_type" *: *"[a-z_]*"' | head -1 | sed 's/.*"\([a-z_]*\)"$/\1/')
+  printf '%s' "${kind:-unknown}" > "$f.wait"
+fi
 printf '%s' "$1" > "$f.tmp" && mv -f "$f.tmp" "$f"
 # remember the Claude session id so the tab can be branched
 sid=$(printf '%s' "$input" | grep -o '"session_id" *: *"[A-Za-z0-9-]*"' | head -1 | sed 's/.*"\([A-Za-z0-9-]*\)"$/\1/')

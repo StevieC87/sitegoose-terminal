@@ -9,17 +9,18 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 ## What it does
 
 - **Status on every tab:** a small dot (or the word, when the tab is wide): orange **working…** · blue **needs you** · green **done** · red **stopped** when an API error ended Claude's turn (e.g. "Connection lost mid-response") · red **stuck?** when Claude is meant to be working but nothing has changed on screen for 5 minutes
-- **Recap line:** above each terminal, the folder, your last request to Claude and when you sent it, plus a note you can type. Hover a tab to see it too
-- **A pop-up and a sound** when a tab you're not looking at needs you, finishes, stops or looks stuck, with a warning sound for those last two. Each tab pings once until you've looked at it (either can be turned off in the tab ▾ menu)
+- **Recap line:** above each terminal, the folder, your last request to Claude and when you sent it, how full the session's context is (e.g. *110k context*, or *45% context* for Codex), plus a note you can type. Hover a tab to see it too
+- **A pop-up and a sound** when a tab you're not looking at needs you, finishes, stops or looks stuck, with a warning sound for those last two. When Claude asks permission, the pop-up has an **Approve** button, so you can say yes without leaving what you're doing. Each tab pings once until you've looked at it (either can be turned off in the tab ▾ menu)
 - **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize, and drag a square by its top line onto another to swap them; untick ▾ → *Show in grid* to keep a tab out of it
 - **Branch a Claude Code or Codex session:** ▾ → *Branch … session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
 - **Start a tab with your AI already running:** the ▾ next to + opens a new tab with Claude Code, Codex, Gemini… (whichever you have installed), and you can make + do that by default
 - **Favourite folders:** the folder button opens a new tab straight in a project you use often, click the folder for a shell, or the Claude / Codex / Gemini button beside it to start that tool there; no more `cd`. New tabs also open in the folder of the tab you're in
-- **Clickable links and paths:** Ctrl+click a URL to open it, a folder to open it, or a file to see it selected in its folder
+- **Clickable links and paths:** Ctrl+click a URL to open it, a folder to open it, or a file to see it selected in its folder, even when the path is split over two lines
+- **Snippets:** saved text you paste often (a prompt, a command); click one in the snippets button or press Ctrl+Shift+1…9, and reorder them with the ▲ ▼ arrows
 - **Find** (Ctrl+Shift+F): search a tab's text, e.g. for the error your agent printed ten screens ago
 - **Asks before closing** a tab or the window while Claude or another program is still running in it; idle tabs just close
 - **Your own name and colour per tab**, separate from the status colour (double-click to rename, ▾ for the menu); new tabs take the colour of the tab you open them from
-- **Picks up where you left off:** tabs, names, colours, folders, grid and zoom come back on restart
+- **Picks up where you left off:** tabs, names, colours, folders, grid and zoom come back on restart, and so do the Claude Code and Codex conversations that were running in them (turn off in the tab ▾ menu)
 - **Light and native:** Python + GTK + VTE (the engine behind GNOME Terminal), about 65 MB of RAM with 4 tabs, no Electron, no accounts, no telemetry
 
 ![Grid view](docs/grid.png)
@@ -28,11 +29,11 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 
 ## Works with
 
-| Tool | Working | Needs you | Done | Recap | Branch |
-|---|---|---|---|---|---|
-| Claude Code (hooks) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Codex CLI (notify) | ✓ | | ✓ | ✓ | ✓ |
-| Anything else: Gemini CLI, opencode, Aider, long builds… | ✓ | | ✓ | | |
+| Tool | Working | Needs you | Done | Recap | Branch | Back after restart |
+|---|---|---|---|---|---|---|
+| Claude Code (hooks) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Codex CLI (notify) | ✓ | | ✓ | ✓ | ✓ | ✓ |
+| Anything else: Gemini CLI, opencode, Aider, long builds… | ✓ | | ✓ | | | |
 
 "Anything else" works by watching the tab: output moving means working, output stopping means done. Only tools that report a permission prompt (Claude Code today) can show **needs you**.
 
@@ -86,7 +87,7 @@ To update by hand: `cd sitegoose-terminal && git pull && ./install.sh`
 | Ctrl+Shift+F | Find in the tab (Enter / Shift+Enter: next / previous, Esc: close) |
 | F11 | Full screen |
 | Ctrl+Shift+C / V | Copy / paste |
-| Ctrl+Shift+1…9 | Paste snippet 1…9 (their order in the snippets menu: Move up / down, Sort A–Z) |
+| Ctrl+Shift+1…9 | Paste snippet 1…9 (their order in the snippets menu: ▲ ▼ arrows, Sort A–Z) |
 | Ctrl + / − / 0 | Zoom in / out / reset |
 | Ctrl+click a link / path | Open link in browser · open folder · show file in its folder |
 | Double-click tab | Rename |
@@ -107,10 +108,10 @@ Each tab is its own process: if a program in one tab crashes, only that tab clos
 
 ## Releasing a new version
 
-1. Raise `VERSION` at the top of `sitegoose-terminal.py` (1.1 → 1.2).
+1. Raise `VERSION` at the top of `sitegoose-terminal.py` (1.2 → 1.3).
 2. Add its section at the top of `CHANGELOG.md`, in plain words.
 3. Commit and push, then publish the release with that section as its notes:
-   `gh release create v1.2 --title "1.2" --notes "…"`
+   `gh release create v1.3 --title "1.3" --notes "…"`
 
 Every copy with update checks on shows the Update button within a day.
 

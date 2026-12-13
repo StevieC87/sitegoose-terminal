@@ -3,6 +3,11 @@
 The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
 version is out. Each release's notes are its section below.
 
+## 1.1.1 (13 December 2026)
+
+- **Codex tabs keep their green "done".** Switching to another tab or square, clicking in a Codex pane or
+  scrolling it with the mouse wheel no longer wipes the green light before you've seen it. Only typing does.
+
 ## 1.1 (13 December 2026)
 
 - **Red "stopped" when Claude hits an error.** When an API error ends Claude's turn (e.g. "Connection lost

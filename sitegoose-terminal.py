@@ -142,9 +142,11 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # this copy's version; a GitHub release tagged higher (v1.2…) shows the Update button. Bump it,
 # add the CHANGELOG.md entry and publish the release together (README, "Releasing").
-VERSION = "1.1"
+VERSION = "1.1.1"
 REPO = "StevieC87/sitegoose-terminal"
 UPDATE_EVERY_S = 86400  # once a day, and 15 s after start
+# what the terminal sends a program on its own: focus in / out, and mouse clicks and wheel (SGR or X10)
+TERMINAL_REPORT = re.compile(r"(?:\x1b\[[IO]|\x1b\[<[\d;]*[Mm]|\x1b\[M[\s\S]{3})+")
 LOGO = os.path.join(HERE, "goose.png")  # the picture the ASCII goose is drawn from
 ICON = os.path.join(HERE, "icon.png")  # the ASCII goose: app menu, dock and title bar
 _W, _O, _B, _D, _R = "\x1b[97m", "\x1b[38;5;214m", "\x1b[1m", "\x1b[2m", "\x1b[0m"
@@ -760,7 +762,12 @@ class Tab(Gtk.Box):
             if status:
                 ctx.add_class("ct-" + status)
 
-    def on_input(self, *_):
+    def on_input(self, term, text, size):
+        # Codex and other full-screen tools ask for focus and mouse reports, which reach us as
+        # "input" too: leaving the pane, coming back or scrolling to read isn't typing, and must
+        # not wipe the green "done" you haven't seen yet
+        if TERMINAL_REPORT.fullmatch(text or ""):
+            return
         self.last_in = time.monotonic()
         if self.gen == "done":
             self.gen = None  # you've typed since; the green "done" has been seen

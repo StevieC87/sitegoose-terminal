@@ -14,7 +14,7 @@ Running several Claude Code, Codex, Gemini or opencode sessions means clicking t
 - **Grid view** (Ctrl+Shift+G): all sessions at once, 2 side by side, 4 as squares and so on; drag the borders to resize, and drag a square by its top line onto another to swap them; untick ▾ → *Show in grid* to keep a tab out of it
 - **Branch a Claude Code or Codex session:** ▾ → *Branch … session* opens a new tab with a copy of the conversation, so you can try another direction while the original stays as it was
 - **Start a tab with your AI already running:** the ▾ next to + opens a new tab with Claude Code, Codex, Gemini… (whichever you have installed), and you can make + do that by default
-- **Favourite folders:** the folder button opens a new tab straight in a project you use often, in a shell or with your AI tool; no more `cd`. New tabs also open in the folder of the tab you're in
+- **Favourite folders:** the folder button opens a new tab straight in a project you use often, click the folder for a shell, or the Claude / Codex / Gemini button beside it to start that tool there; no more `cd`. New tabs also open in the folder of the tab you're in
 - **Clickable links and paths:** Ctrl+click a URL to open it, a folder to open it, or a file to see it selected in its folder
 - **Find** (Ctrl+Shift+F): search a tab's text, e.g. for the error your agent printed ten screens ago
 - **Asks before closing** a tab or the window while Claude or another program is still running in it; idle tabs just close
@@ -74,6 +74,7 @@ To remove: `./uninstall.sh`
 | Ctrl+Shift+F | Find in the tab (Enter / Shift+Enter: next / previous, Esc: close) |
 | F11 | Full screen |
 | Ctrl+Shift+C / V | Copy / paste |
+| Ctrl+Shift+1…9 | Paste snippet 1…9 (their order in the snippets menu: Move up / down, Sort A–Z) |
 | Ctrl + / − / 0 | Zoom in / out / reset |
 | Ctrl+click a link / path | Open link in browser · open folder · show file in its folder |
 | Double-click tab | Rename |

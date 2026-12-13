@@ -66,6 +66,9 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 
 
 .ct-badge {{ font-size: 10px; font-weight: bold; padding: 1px 7px; border-radius: 9px; }}
+/* favourite folders menu: the AI tool buttons beside each folder */
+.ct-chip {{ font-size: 10px; padding: 1px 8px; border-radius: 9px; background: #2b2d31; color: #9a9da3; }}
+.ct-chip.on {{ background: #5b5bd6; color: #ffffff; }}
 .ct-badge.b-working {{ background: #f5a623; color: #1a1a1a; }}
 .ct-badge.b-waiting {{ background: #3b8beb; color: #ffffff; }}
 .ct-badge.b-done    {{ background: #2ecc71; color: #1a1a1a; }}
@@ -93,6 +96,8 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 }}
 .ct-close {{ opacity: 0; }}
 .ct-tab:hover .ct-close, .ct-tab.active .ct-close, .ct-close:hover {{ opacity: 1; }}
+.ct-handle:hover .ct-pane-close {{ opacity: 1; }}
+.ct-pane-close {{ margin-right: 4px; }}
 .ct-close:hover, .ct-add:hover {{ background: #33353a; color: #fff; }}
 .ct-add {{ padding: 6px 10px; margin-left: 2px; }}
 .ct-add.on {{ background: #33353a; color: #fff; }}
@@ -104,7 +109,10 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-grid.on paned > separator:hover {{ background: #3a3c41; }}
 .ct-grid.on .ct-pane {{ border: 1px solid #2b2d31; }}
 .ct-grid.on .ct-pane.ct-drop {{ border-color: #c8cbd1; }}
-.ct-grid.on .ct-pane.active {{ border-color: #6b6e75; }}
+/* the open square: a light frame and its top line lit like the open tab, so it's plain which one you're in */
+.ct-grid.on .ct-pane.active {{ border: 2px solid #d4d6db; }}
+.ct-grid.on .ct-pane.active .ct-recap {{ background: #383a40; border-bottom-color: #4a4d54; }}
+.ct-grid.on .ct-pane.active .ct-recap label {{ color: #ffffff; }}
 /* the tab a clicked pop-up was about: flashes for a few seconds */
 .ct-grid.on .ct-pane.ct-flash {{ border: 3px solid #fff; }}
 .ct-tab.ct-flash {{ background: #4a4d54; }}
@@ -366,6 +374,15 @@ class Tab(Gtk.Box):
         self.recap_row.pack_start(self.recap_dot, False, False, 0)
         self.recap_row.pack_start(self.recap, True, True, 0)
         self.recap_row.pack_start(self.note_entry, False, False, 0)
+        # in grid view, an X at the end of the line closes this square's tab (shown on hover, see CSS)
+        self.pane_close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        self.pane_close.get_style_context().add_class("ct-close")
+        self.pane_close.get_style_context().add_class("ct-pane-close")
+        self.pane_close.set_valign(Gtk.Align.CENTER)
+        self.pane_close.set_tooltip_text("Close this tab")
+        self.pane_close.connect("clicked", lambda *_: self.request_close())
+        self.pane_close.set_no_show_all(True)  # only in the grid (App.layout)
+        self.recap_row.pack_start(self.pane_close, False, False, 0)
         self.recap.show()
         self.note_entry.show()
         self.recap_row.set_no_show_all(True)  # the row itself follows the "Show recap line" setting
@@ -394,7 +411,10 @@ class Tab(Gtk.Box):
         # in grid view, drag a square by this line onto another square to swap them
         handle = Gtk.EventBox()
         handle.add(self.recap_row)
-        handle.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        # enter/leave too, so the line gets :hover and shows its X
+        handle.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                          | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        handle.get_style_context().add_class("ct-handle")
         handle.connect("button-press-event", self.on_pane_press)
         handle.connect("motion-notify-event", self.on_pane_motion)
         handle.connect("button-release-event", self.on_pane_release)
@@ -462,6 +482,12 @@ class Tab(Gtk.Box):
         self.button.connect("size-allocate", self.on_tab_size)
         self.button.connect("motion-notify-event", self.on_motion)
         self.button.connect("button-release-event", self.on_release)
+        # The tabs sit in the title bar, whose own drag gesture moves the window and takes the
+        # pointer away from us. GTK leaves a drag alone when the widget under it has a drag
+        # gesture that saw the press, so this one is only there to say "this tab takes its drags";
+        # the handlers above still do the work.
+        self.claim_drag = Gtk.GestureDrag.new(self.button)
+        self.claim_drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         self.button.show_all()
         for w in (self.button, self):
             w.get_style_context().add_provider(
@@ -1173,6 +1199,7 @@ class App(Gtk.Window):
         self.view.show_all()
         for t in self._tabs:
             t.set_status(t.status)  # the dot on the recap line shows in the grid only
+            t.pane_close.set_visible(not self.single)
 
     def mark_grid_btn(self):
         ctx = self.grid_btn.get_style_context()
@@ -1251,16 +1278,12 @@ class App(Gtk.Window):
         menu = Gtk.Menu()
         home = os.path.expanduser("~")
 
-        def item(markup, fn, parent=menu, sensitive=True, click_only=False):
+        def item(markup, fn, parent=menu, sensitive=True):
             it = Gtk.MenuItem()
             lbl = Gtk.Label(xalign=0)
             lbl.set_markup(markup)
             it.add(lbl)
-            if click_only:  # an item with a submenu gets "activate" on hover too: only a real click opens it
-                it.connect("button-release-event",
-                           lambda w, ev: ev.button == 1 and (menu.popdown(), fn(), True)[-1])
-            else:
-                it.connect("activate", lambda *_: fn())
+            it.connect("activate", lambda *_: fn())
             it.set_sensitive(sensitive)
             parent.append(it)
             return it
@@ -1271,21 +1294,57 @@ class App(Gtk.Window):
         def dot(hexc):
             return f'<span foreground="{hexc}">●</span>  ' if hexc else "○  "
 
+        def fav_row(f, color, markup):
+            """Click the folder: a shell there. Click a button beside it: that AI tool there."""
+            it = Gtk.MenuItem()
+            row = Gtk.Box(spacing=6)
+            lbl = Gtk.Label(xalign=0)
+            lbl.set_markup(markup)
+            row.pack_start(lbl, True, True, 0)
+            chips = []
+            for label, cmd in self.agents:
+                chip = Gtk.Label(label=label.split()[0])
+                chip.get_style_context().add_class("ct-chip")
+                chip.set_tooltip_text(f"Open with {label}")
+                row.pack_start(chip, False, False, 0)
+                chips.append((chip, cmd))
+            it.add(row)
+            it.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+
+            def under(ev):
+                for chip, cmd in chips:
+                    x, _ = chip.translate_coordinates(it, 0, 0)
+                    if x - 3 <= ev.x < x + chip.get_allocated_width() + 3:
+                        return chip, cmd
+                return None, None
+
+            def mark(hit):
+                for chip, _ in chips:
+                    (chip.get_style_context().add_class if chip is hit else chip.get_style_context().remove_class)("on")
+
+            def release(w, ev):
+                if ev.button != 1:
+                    return False
+                _, cmd = under(ev)
+                menu.popdown()
+                self.new_tab(f, cmd=cmd, color=color, inherit=False)
+                return True  # the click is handled here, so "activate" (kept for Enter) doesn't open a second tab
+
+            it.connect("motion-notify-event", lambda w, ev: mark(under(ev)[0]) or False)
+            it.connect("leave-notify-event", lambda *_: mark(None) or False)
+            it.connect("button-release-event", release)
+            it.connect("activate", lambda *_: self.new_tab(f, color=color, inherit=False))
+            menu.append(it)
+
         for f in self.favourites:
             name = GLib.markup_escape_text(os.path.basename(f.rstrip("/")) or f)
             where = GLib.markup_escape_text(short(f))
-            ok = os.path.isdir(f)
             color = self.fav_colors.get(f)
-            fav = item(dot(color) + f"{name}   <span alpha='55%'>{where}</span>" + ("" if ok else "  <i>(missing)</i>"),
-                       lambda f=f, color=color: self.new_tab(f, cmd=self.default_agent, color=color, inherit=False),
-                       sensitive=ok, click_only=ok and bool(self.agents))
-            if ok and self.agents:  # choose what to start there: shell, Claude Code, Codex…
-                sub = Gtk.Menu()
-                for label, cmd in [("Shell", None)] + self.agents:
-                    star = "  <span alpha='55%'>(+ default)</span>" if cmd == self.default_agent else ""
-                    item(GLib.markup_escape_text(f"Open with {label}" if cmd else "Open in a shell") + star,
-                         lambda f=f, cmd=cmd, color=color: self.new_tab(f, cmd=cmd, color=color, inherit=False), sub)
-                fav.set_submenu(sub)
+            if os.path.isdir(f):
+                fav_row(f, color, dot(color) + f"{name}   <span alpha='55%'>{where}</span>")
+            else:
+                item(dot(color) + f"{name}   <span alpha='55%'>{where}</span>  <i>(missing)</i>", lambda: None,
+                     sensitive=False)
         if not self.favourites:
             item("<span alpha='55%'>No favourites yet</span>", lambda: None, sensitive=False)
         menu.append(Gtk.SeparatorMenuItem())
@@ -1325,20 +1384,31 @@ class App(Gtk.Window):
             parent.append(it)
             return it
 
-        for s in self.snippets:
-            item(GLib.markup_escape_text(s["title"]), lambda s=s: self.paste_snippet(s), tip=s["text"],
+        # how it works, in small grey letters above the list
+        item("<small><span alpha='55%'>Click one, or press Ctrl+Shift+1…9, to paste it into this tab\n"
+             "(no Enter, so you can check it first). Move up / down sets the numbers.</span></small>",
+             lambda: None, sensitive=False)
+        for i, s in enumerate(self.snippets):  # the first nine paste with Ctrl+Shift+1…9, in this order
+            keys = f"   <span alpha='55%'>Ctrl+Shift+{i + 1}</span>" if i < 9 else ""
+            item(GLib.markup_escape_text(s["title"]) + keys, lambda s=s: self.paste_snippet(s), tip=s["text"],
                  sensitive=bool(self.cur))
         if not self.snippets:
             item("<span alpha='55%'>No snippets yet</span>", lambda: None, sensitive=False)
         menu.append(Gtk.SeparatorMenuItem())
         item("Add snippet…", lambda: self.edit_snippet(None))
         if self.snippets:
-            edit, remove = Gtk.Menu(), Gtk.Menu()
-            for s in self.snippets:
+            edit, remove, up, down = Gtk.Menu(), Gtk.Menu(), Gtk.Menu(), Gtk.Menu()
+            for i, s in enumerate(self.snippets):
                 title = GLib.markup_escape_text(s["title"])
                 item(title, lambda s=s: self.edit_snippet(s), edit)
                 item(title, lambda s=s: self.remove_snippet(s), remove)
+                item(title, lambda s=s: self.move_snippet(s, -1), up, sensitive=i > 0)
+                item(title, lambda s=s: self.move_snippet(s, 1), down, sensitive=i < len(self.snippets) - 1)
             item("Edit", lambda: None).set_submenu(edit)
+            if len(self.snippets) > 1:
+                item("Move up", lambda: None).set_submenu(up)
+                item("Move down", lambda: None).set_submenu(down)
+                item("Sort A–Z", self.sort_snippets)
             item("Remove", lambda: None).set_submenu(remove)
         menu.show_all()
         menu.attach_to_widget(self.snip_btn, None)
@@ -1389,6 +1459,17 @@ class App(Gtk.Window):
         if s in self.snippets:
             self.snippets.remove(s)
             self.save_soon()
+
+    def move_snippet(self, s, step):
+        i = self.snippets.index(s) + step
+        if 0 <= i < len(self.snippets):
+            self.snippets.remove(s)
+            self.snippets.insert(i, s)
+            self.save_soon()
+
+    def sort_snippets(self):
+        self.snippets.sort(key=lambda s: s["title"].casefold())
+        self.save_soon()
 
     def set_show_recap(self, on):
         self.show_recap = on
@@ -1643,6 +1724,14 @@ class App(Gtk.Window):
             if k in (Gdk.KEY_0, Gdk.KEY_KP_0):
                 self.zoom(1.0); return True
         if mods == cs:
+            # Ctrl+Shift+1…9 pastes that snippet; Shift turns the key into ! @ #…, so read the key itself
+            _, plain, *_ = Gdk.Keymap.get_for_display(self.get_display()).translate_keyboard_state(
+                ev.hardware_keycode, Gdk.ModifierType(0), ev.group)
+            if Gdk.KEY_1 <= plain <= Gdk.KEY_9:
+                i = plain - Gdk.KEY_1
+                if i < len(self.snippets):
+                    self.paste_snippet(self.snippets[i])
+                return True
             if k == Gdk.KEY_t:
                 self.new_tab(cmd=self.default_agent); return True
             if k == Gdk.KEY_a:  # new tab with your AI tool (the + choice, else the first installed)

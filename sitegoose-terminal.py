@@ -8,7 +8,7 @@ Status shows as a coloured dot (or word, if the tab is wide) on the tab; your ow
 bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
 saved to ~/.config/sitegoose-terminal/session.json.
 """
-import glob, json, math, os, re, shlex, shutil, signal, stat, threading, time, urllib.request, uuid
+import glob, json, math, os, re, shlex, shutil, signal, stat, threading, time, urllib.parse, urllib.request, uuid
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
@@ -566,8 +566,63 @@ class Tab(Gtk.Box):
     def on_term_click(self, term, ev):
         if ev.button != 1 or not (ev.state & Gdk.ModifierType.CONTROL_MASK):
             return False
-        target = term.hyperlink_check_event(ev) or (term.match_check_event(ev) or (None,))[0]
+        link = term.hyperlink_check_event(ev)
+        if link:
+            return open_target(link, self.cwd())
+        if any(open_target(c, self.cwd()) for c in self.wrapped_paths(term, ev)):
+            return True
+        target = (term.match_check_event(ev) or (None,))[0]
         return bool(target) and open_target(target, self.cwd())
+
+    def wrapped_paths(self, term, ev):
+        """Paths under the click that the program broke onto the next line itself (Claude Code puts a
+        real newline, plus indent, in long paths, so the terminal only sees half). Glues the lines
+        around the click back together; longest first, since half a path can be a real folder too."""
+        cols = term.get_column_count()
+        pad = term.get_style_context().get_padding(term.get_state_flags())
+        col = int((ev.x - pad.left) // term.get_char_width())
+        row = int((ev.y - pad.top) // term.get_char_height() + term.get_vadjustment().get_value())
+
+        def line(r):
+            if r < 0:
+                return None
+            text = term.get_text_range_format(Vte.Format.TEXT, r, 0, r, cols - 1)[0]
+            return None if text is None else text.rstrip("\n").rstrip()
+
+        here = line(row)
+        if not here:
+            return []
+        pathish = r"[\w.\-@+%~/]"
+        # the rows to glue: going up, then down, while a path carries on over the line break
+        run = [here]
+        for step in (-1, 1):
+            for k in range(1, 4):
+                nxt = line(row + step * k)
+                if not nxt:
+                    break
+                upper, lower = (nxt, run[0]) if step < 0 else (run[-1], nxt)
+                if not (re.search(pathish + "$", upper) and re.match(r"\s*" + pathish, lower)):
+                    break
+                run.insert(0, nxt) if step < 0 else run.append(nxt)
+        joined, joins, click = "", [], 0
+        for i, text in enumerate(run):
+            part = text if i == 0 else text.lstrip()
+            if i:
+                joins.append(len(joined))
+            if text is here:
+                click = len(joined) + max(0, col - (len(text) - len(part)))
+            joined += part
+        if not joins:
+            return []  # nothing glued: the usual matching already covers it
+        out = []
+        for pattern in LINK_PATTERNS[1:]:  # paths only; wrapped web links come marked (OSC 8)
+            for m in re.finditer(pattern, joined):
+                if not (m.start() <= click < m.end()):
+                    continue
+                starts = [m.start()] + [b for b in joins if m.start() < b <= click]
+                ends = [m.end()] + [b for b in joins if click < b < m.end()]
+                out += [joined[a:b] for a in starts for b in ends]
+        return sorted(set(out), key=len, reverse=True)
 
     def on_child_exited(self, *_):
         self.pid = None  # already reaped by VTE; the number may belong to another process now
@@ -668,6 +723,8 @@ class Tab(Gtk.Box):
             menu.append(chk)
         if self.app.update:
             add(f"Update to {self.app.update[0].lstrip('v')} (what's new)…", self.app.show_update)
+        menu.append(Gtk.SeparatorMenuItem())
+        add("Ideas or problems? Tell us on GitHub…", self.app.feedback)
         menu.show_all()
         menu.attach_to_widget(self.button, None)
         if ev:
@@ -1219,6 +1276,11 @@ class App(Gtk.Window):
         dlg.connect("response", respond)
         dlg.show_all()
 
+    def feedback(self):
+        """A new GitHub issue in the browser, with this copy's version filled in. Nothing is sent from here."""
+        body = urllib.parse.quote(f"\n\n---\nSiteGoose Terminal {VERSION}")
+        Gtk.show_uri_on_window(self, f"https://github.com/{REPO}/issues/new?body={body}", Gdk.CURRENT_TIME)
+
     # ---- session ----
 
     def restore(self):
@@ -1545,50 +1607,81 @@ class App(Gtk.Window):
         menu.popup_at_widget(self.fav_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
 
     def snip_menu(self):
-        """Snippets: click one to paste it into the current tab (no Enter, so you can check it first)."""
-        menu = Gtk.Menu()
+        """Snippets: click one to paste it into the current tab (no Enter, so you can check it first).
+        A popover, not a menu, so it stays open while you reorder with the arrows."""
+        pop = Gtk.Popover(relative_to=self.snip_btn, position=Gtk.PositionType.BOTTOM)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{side}")(8)
+        pop.add(box)
+        self.fill_snip_popover(pop, box)
+        pop.popup()
 
-        def item(markup, fn, parent=menu, sensitive=True, tip=None):
-            it = Gtk.MenuItem()
-            lbl = Gtk.Label(xalign=0)
+    def fill_snip_popover(self, pop, box):
+        for child in box.get_children():
+            child.destroy()
+
+        def refill(fn):
+            def go(*_):
+                fn()
+                self.fill_snip_popover(pop, box)
+            return go
+
+        def then_close(fn):
+            def go(*_):
+                pop.popdown()
+                fn()
+            return go
+
+        def icon(name, tip, cb, sensitive=True):
+            b = Gtk.Button.new_from_icon_name(name, Gtk.IconSize.MENU)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.set_tooltip_text(tip)
+            b.set_sensitive(sensitive)
+            b.connect("clicked", cb)
+            return b
+
+        def flat(markup, cb, sensitive=True, tip=None):
+            b = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+            lbl = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=40)
             lbl.set_markup(markup)
-            it.add(lbl)
-            it.connect("activate", lambda *_: fn())
-            it.set_sensitive(sensitive)
+            b.add(lbl)
+            b.set_sensitive(sensitive)
             if tip:
-                it.set_tooltip_text(tip)
-            parent.append(it)
-            return it
+                b.set_tooltip_text(tip)
+            b.connect("clicked", cb)
+            return b
 
         # how it works, in small grey letters above the list
-        item("<small><span alpha='55%'>Click one, or press Ctrl+Shift+1…9, to paste it into this tab\n"
-             "(no Enter, so you can check it first). Move up / down sets the numbers.</span></small>",
-             lambda: None, sensitive=False)
+        hint = Gtk.Label(xalign=0)
+        hint.set_markup("<small><span alpha='55%'>Click one, or press Ctrl+Shift+1…9, to paste it into this tab\n"
+                        "(no Enter, so you can check it first). The arrows set the numbers.</span></small>")
+        box.pack_start(hint, False, False, 4)
+        n = len(self.snippets)
         for i, s in enumerate(self.snippets):  # the first nine paste with Ctrl+Shift+1…9, in this order
             keys = f"   <span alpha='55%'>Ctrl+Shift+{i + 1}</span>" if i < 9 else ""
-            item(GLib.markup_escape_text(s["title"]) + keys, lambda s=s: self.paste_snippet(s), tip=s["text"],
-                 sensitive=bool(self.cur))
-        if not self.snippets:
-            item("<span alpha='55%'>No snippets yet</span>", lambda: None, sensitive=False)
-        menu.append(Gtk.SeparatorMenuItem())
-        item("Add snippet…", lambda: self.edit_snippet(None))
-        if self.snippets:
-            edit, remove, up, down = Gtk.Menu(), Gtk.Menu(), Gtk.Menu(), Gtk.Menu()
-            for i, s in enumerate(self.snippets):
-                title = GLib.markup_escape_text(s["title"])
-                item(title, lambda s=s: self.edit_snippet(s), edit)
-                item(title, lambda s=s: self.remove_snippet(s), remove)
-                item(title, lambda s=s: self.move_snippet(s, -1), up, sensitive=i > 0)
-                item(title, lambda s=s: self.move_snippet(s, 1), down, sensitive=i < len(self.snippets) - 1)
-            item("Edit", lambda: None).set_submenu(edit)
-            if len(self.snippets) > 1:
-                item("Move up", lambda: None).set_submenu(up)
-                item("Move down", lambda: None).set_submenu(down)
-                item("Sort A–Z", self.sort_snippets)
-            item("Remove", lambda: None).set_submenu(remove)
-        menu.show_all()
-        menu.attach_to_widget(self.snip_btn, None)
-        menu.popup_at_widget(self.snip_btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+            row = Gtk.Box(spacing=0)
+            row.pack_start(flat(GLib.markup_escape_text(s["title"]) + keys,
+                                then_close(lambda s=s: self.paste_snippet(s)), bool(self.cur), s["text"]),
+                           True, True, 0)
+            row.pack_start(icon("go-up-symbolic", "Move up", refill(lambda s=s: self.move_snippet(s, -1)), i > 0),
+                           False, False, 0)
+            row.pack_start(icon("go-down-symbolic", "Move down", refill(lambda s=s: self.move_snippet(s, 1)),
+                                i < n - 1), False, False, 0)
+            row.pack_start(icon("document-edit-symbolic", "Edit", then_close(lambda s=s: self.edit_snippet(s))),
+                           False, False, 0)
+            row.pack_start(icon("window-close-symbolic", "Remove", refill(lambda s=s: self.remove_snippet(s))),
+                           False, False, 0)
+            box.pack_start(row, False, False, 0)
+        if not n:
+            empty = Gtk.Label(xalign=0)
+            empty.set_markup("<span alpha='55%'>No snippets yet</span>")
+            box.pack_start(empty, False, False, 4)
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(flat("Add snippet…", then_close(lambda: self.edit_snippet(None))), False, False, 0)
+        if n > 1:
+            box.pack_start(flat("Sort A–Z", refill(self.sort_snippets)), False, False, 0)
+        box.show_all()
 
     def paste_snippet(self, s):
         if self.cur:

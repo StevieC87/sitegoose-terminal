@@ -310,6 +310,9 @@ class Tab(Gtk.Box):
         self.gen = None  # status from output detection
         self.busy_since = None
         self.worked = 0
+        # what this tab has already pinged you about since you last looked at it: a session that
+        # wakes up by itself (a background shell or agent finishing) is "done" again and again
+        self.pinged = set()
         self.last_in = self.last_out = 0.0
         self.pid = None
         self.color = None
@@ -1036,7 +1039,7 @@ class App(Gtk.Window):
         self.rdrag.set_button(3)
         self.rdrag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         self.rdrag.connect("drag-update", self.on_rdrag)
-        self.connect("focus-in-event", lambda *_: self.set_urgency_hint(False))
+        self.connect("focus-in-event", lambda *_: self.on_focus_in() or False)
         self.connect("delete-event", self.on_delete)
         self.connect("destroy", self.on_destroy)
 
@@ -1218,6 +1221,7 @@ class App(Gtk.Window):
             return
         changed = tab is not self.cur
         self.cur = tab
+        tab.pinged.clear()  # you're looking at it: its next "done" or "needs you" pings again
         if changed and (not self.grid_mode or self.single or not tab.in_grid):
             self.layout()  # in the grid, only a tab left out of it (or coming back from one) needs a new layout
         self.renumber()
@@ -1657,14 +1661,20 @@ class App(Gtk.Window):
         visible = tab is self.cur or self.grid_mode
         if self.is_active() and visible:
             return  # you're already looking at it
+        if status in tab.pinged:
+            return  # told you once already; again only after you've looked at the tab
+        tab.pinged.add(status)
         text, sound = NOTIFY[status]
         n = self._tabs.index(tab) + 1
         if self.notify_on:
             # clicking the pop-up brings this tab up and flashes it
             try:
-                p = Gio.Subprocess.new(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
-                                        "-A", "default=Show tab", f"Tab {n}: {tab.label()}", f"Claude {text}"],
-                                       Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+                # debug output on, for the click's activation token (on_notify_reply)
+                launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE
+                                                      | Gio.SubprocessFlags.STDERR_PIPE)
+                launcher.setenv("G_MESSAGES_DEBUG", "all", True)
+                p = launcher.spawnv(["notify-send", "-a", "SiteGoose Terminal", "-i", "utilities-terminal",
+                                     "-A", "default=Show tab", f"Tab {n}: {tab.label()}", f"Claude {text}"])
                 p.communicate_utf8_async(None, None, lambda p, res: self.on_notify_reply(tab, p, res))
             except GLib.Error:
                 pass
@@ -1672,13 +1682,26 @@ class App(Gtk.Window):
             spawn_quiet(["canberra-gtk-play", "-i", sound])
         self.set_urgency_hint(True)  # the dock still highlights the window
 
+    def on_focus_in(self):
+        """Back at the window: every tab on screen counts as seen (in the grid, all its squares)."""
+        self.set_urgency_hint(False)
+        for t in (self.grid_tabs() if self.grid_mode else [self.cur]):
+            if t:
+                t.pinged.clear()
+
     def on_notify_reply(self, tab, p, res):
         try:
-            _, out, _ = p.communicate_utf8_finish(res)
+            _, out, err = p.communicate_utf8_finish(res)
         except GLib.Error:
             return
-        if (out or "").strip() != "default" or self.closing or tab not in self._tabs:
+        # its debug lines (switched on in notify) share stdout with the action name
+        if "default" not in (out or "").splitlines() or self.closing or tab not in self._tabs:
             return
+        # On Wayland a window may only come to the front with the token from your click; notify-send
+        # only reports it in its debug output. Without one (X11, older desktops) present() still works.
+        token = re.search(r"Activation Token: (\S+)", (out or "") + (err or ""))
+        if token:
+            self.set_startup_id(token.group(1))
         self.present()
         self.select(tab)
         self.flash(tab)

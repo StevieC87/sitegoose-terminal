@@ -59,6 +59,18 @@ Moved the folder? Run `./install.sh` again and it re-points the app menu and hoo
 
 To remove: `./uninstall.sh`
 
+## Updates
+
+Once a day the app asks GitHub for this project's latest release. That one request is all it sends: no
+usage data, nothing about you. When a newer version is out, an **Update** button appears in the title bar;
+it shows what's new and updates your copy with one click (`git pull`, then `install.sh` again for the hooks).
+Close and reopen the app afterwards. Turn the check off in any tab's ▾ menu → *Check for updates*.
+
+What changed in each version: [CHANGELOG.md](CHANGELOG.md). To hear about new versions by email, click
+**Watch → Custom → Releases** at the top of the GitHub page.
+
+To update by hand: `cd sitegoose-terminal && git pull && ./install.sh`
+
 ## Keys
 
 | Keys | Action |
@@ -92,6 +104,15 @@ printf working > "$SITEGOOSE_TAB_DIR/$SITEGOOSE_TAB_ID"   # or waiting / done
 ```
 
 Each tab is its own process: if a program in one tab crashes, only that tab closes.
+
+## Releasing a new version
+
+1. Raise `VERSION` at the top of `sitegoose-terminal.py` (1.1 → 1.2).
+2. Add its section at the top of `CHANGELOG.md`, in plain words.
+3. Commit and push, then publish the release with that section as its notes:
+   `gh release create v1.2 --title "1.2" --notes "…"`
+
+Every copy with update checks on shows the Update button within a day.
 
 ## License
 

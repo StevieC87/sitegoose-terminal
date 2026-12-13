@@ -8,7 +8,7 @@ Status shows as a coloured dot (or word, if the tab is wide) on the tab; your ow
 bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
 saved to ~/.config/sitegoose-terminal/session.json.
 """
-import glob, json, math, os, re, shlex, shutil, signal, stat, time, uuid
+import glob, json, math, os, re, shlex, shutil, signal, stat, threading, time, urllib.request, uuid
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
@@ -115,6 +115,8 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-add {{ padding: 6px 10px; margin-left: 2px; }}
 .ct-add.on {{ background: #33353a; color: #fff; }}
 .ct-add.ct-split {{ padding: 6px 2px; margin-left: 0; }}
+.ct-add.ct-update {{ background: #5b5bd6; color: #ffffff; padding: 3px 10px; margin: 6px 4px; font-size: 11px; }}
+.ct-add.ct-update:hover {{ background: #6e6ee0; }}
 
 /* grid view: each pane gets a frame; top bar = Claude status, left bar = your colour */
 .ct-grid.on {{ background: #121315; }}
@@ -138,6 +140,11 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
              "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT", "AI_AGENT",
              "IMPECCABLE_SESSION_ID"}
 HERE = os.path.dirname(os.path.abspath(__file__))
+# this copy's version; a GitHub release tagged higher (v1.2…) shows the Update button. Bump it,
+# add the CHANGELOG.md entry and publish the release together (README, "Releasing").
+VERSION = "1.1"
+REPO = "StevieC87/sitegoose-terminal"
+UPDATE_EVERY_S = 86400  # once a day, and 15 s after start
 LOGO = os.path.join(HERE, "goose.png")  # the picture the ASCII goose is drawn from
 ICON = os.path.join(HERE, "icon.png")  # the ASCII goose: app menu, dock and title bar
 _W, _O, _B, _D, _R = "\x1b[97m", "\x1b[38;5;214m", "\x1b[1m", "\x1b[2m", "\x1b[0m"
@@ -209,6 +216,34 @@ LINK_PATTERNS = [
     r"(?:~|\.{1,2})?/[\w.\-@+%~/]*[\w\-@+%~/](?::\d+){0,2}",
     r"\b[\w.\-@+]+(?:/[\w.\-@+%]+)+(?::\d+){0,2}",
 ]
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+
+
+def latest_release():
+    """(tag, notes, page) of the newest GitHub release; runs in a thread, may raise."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "User-Agent": f"sitegoose-terminal/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        d = json.load(r)
+    return d.get("tag_name") or "", d.get("body") or "", d.get("html_url") or f"https://github.com/{REPO}/releases"
+
+
+def notes_markup(md):
+    """Release notes (CHANGELOG markdown) as Pango markup: wrapped lines joined, **bold**, • bullets."""
+    lines = []
+    for line in md.strip().splitlines():
+        s = line.strip()
+        if line[:1] == " " and lines and s:  # a list item's continuation line
+            lines[-1] += " " + s
+        else:
+            lines.append(s)
+    text = GLib.markup_escape_text("\n".join(lines)).replace("`", "")
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    return re.sub(r"^- ", "•  ", text, flags=re.M)
 
 
 def open_target(text, cwd):
@@ -622,11 +657,15 @@ class Tab(Gtk.Box):
         recap.set_active(self.app.show_recap)
         recap.connect("toggled", lambda r: self.app.set_show_recap(r.get_active()))
         menu.append(recap)
-        for label, attr in (("Pop-up notifications", "notify_on"), ("Sounds", "sound_on")):
+        for label, attr in (("Pop-up notifications", "notify_on"), ("Sounds", "sound_on"),
+                            (f"Check for updates  (you have {VERSION})", "update_on")):
             chk = Gtk.CheckMenuItem(label=label)
             chk.set_active(getattr(self.app, attr))
-            chk.connect("toggled", lambda c, a=attr: (setattr(self.app, a, c.get_active()), self.app.save_soon()))
+            chk.connect("toggled", lambda c, a=attr: (setattr(self.app, a, c.get_active()), self.app.save_soon(),
+                        self.app.update_btn.set_visible(bool(self.app.update) and self.app.update_on)))
             menu.append(chk)
+        if self.app.update:
+            add(f"Update to {self.app.update[0].lstrip('v')} (what's new)…", self.app.show_update)
         menu.show_all()
         menu.attach_to_widget(self.button, None)
         if ev:
@@ -1004,6 +1043,8 @@ class App(Gtk.Window):
         self.agents = installed_agents()
         self.show_recap = True  # the one-line recap above each terminal
         self.notify_on = self.sound_on = True  # pop-ups and sounds when a tab needs you or is done
+        self.update_on = True  # ask GitHub once a day whether a newer version is out
+        self.update = None  # (tag, notes, page) of a newer release, once one is found
         self.default_agent = None  # what + opens: None = plain shell, else a command like "claude"
         self.closing = False  # set while the window is being destroyed
         self.greeted = False  # the goose banner shows once, in the first tab
@@ -1033,13 +1074,19 @@ class App(Gtk.Window):
         self.grid_btn.get_style_context().add_class("ct-add")
         self.grid_btn.set_tooltip_text("Show all tabs side by side (Ctrl+Shift+G)")
         self.grid_btn.connect("clicked", lambda *_: self.toggle_grid())
+        # shown only once GitHub has a newer release (check_update)
+        self.update_btn = Gtk.Button(label="Update")
+        self.update_btn.get_style_context().add_class("ct-add")
+        self.update_btn.get_style_context().add_class("ct-update")
+        self.update_btn.connect("clicked", lambda *_: self.show_update())
+        self.update_btn.set_no_show_all(True)
         bar = Gtk.Box(hexpand=True)
         logo = logo_pixbuf(20)
         if logo:
             img = Gtk.Image.new_from_pixbuf(logo)
             img.set_margin_start(10)
             img.set_margin_end(8)
-            img.set_tooltip_text("SiteGoose Terminal · sitegoose.com")
+            img.set_tooltip_text(f"SiteGoose Terminal {VERSION} · sitegoose.com")
             bar.pack_start(img, False, False, 0)
         bar.pack_start(self.strip, True, True, 0)
         bar.pack_start(add, False, False, 0)
@@ -1047,6 +1094,7 @@ class App(Gtk.Window):
         bar.pack_start(self.fav_btn, False, False, 0)
         bar.pack_start(self.snip_btn, False, False, 0)
         bar.pack_start(self.grid_btn, False, False, 0)
+        bar.pack_start(self.update_btn, False, False, 0)
         grip = Gtk.Box()  # empty title-bar space: grab here to move the window
         grip.set_size_request(48, -1)
         bar.pack_start(grip, False, False, 0)
@@ -1071,6 +1119,98 @@ class App(Gtk.Window):
         self.show_all()
         GLib.timeout_add(POLL_MS, self.poll)
         GLib.timeout_add(AUTOSAVE_MS, self.autosave)
+        GLib.timeout_add_seconds(15, lambda: self.check_update() and False)
+        GLib.timeout_add_seconds(UPDATE_EVERY_S, self.check_update)
+
+    # ---- updates ----
+
+    def check_update(self):
+        """Ask GitHub for the newest release, off the main thread. Nothing else is sent."""
+        if self.update_on and not self.closing:
+            def ask():
+                try:
+                    info = latest_release()
+                except Exception:
+                    return  # offline, GitHub down, no release yet: try again tomorrow
+                GLib.idle_add(lambda: self.on_release(info) or False)
+            threading.Thread(target=ask, daemon=True).start()
+        return True
+
+    def on_release(self, info):
+        if self.closing:
+            return
+        tag = info[0]
+        newer = version_tuple(tag) > version_tuple(VERSION)
+        self.update = info if newer else None
+        self.update_btn.set_visible(newer and self.update_on)
+        if newer:
+            self.update_btn.set_tooltip_text(f"SiteGoose Terminal {tag.lstrip('v')} is out (you have {VERSION}). "
+                                             "Click to see what's new")
+
+    def show_update(self):
+        """What's new in the newer release, and one click to update this copy with git pull."""
+        if not self.update:
+            return
+        tag, notes, page = self.update
+        dlg = Gtk.Dialog(title=f"SiteGoose Terminal {tag.lstrip('v')}", transient_for=self, modal=True)
+        dlg.set_default_size(560, 420)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{side}")(12)
+        head = Gtk.Label(xalign=0, wrap=True)
+        head.set_markup(f"<b>Version {GLib.markup_escape_text(tag.lstrip('v'))} is out.</b> "
+                        f"You have {VERSION}. What's new:")
+        text = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD,
+                            left_margin=6, right_margin=6, pixels_below_lines=4)
+        buf = text.get_buffer()
+        buf.insert_markup(buf.get_start_iter(), notes_markup(notes) or "See the release page.", -1)
+        buf.place_cursor(buf.get_start_iter())  # open at the top of the notes
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.add(text)
+        result = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        box.pack_start(head, False, False, 0)
+        box.pack_start(scroll, True, True, 0)
+        box.pack_start(result, False, False, 0)
+        dlg.add_button("Later", Gtk.ResponseType.CLOSE)
+        dlg.add_button("Open on GitHub", 1)
+        git = os.path.isdir(os.path.join(HERE, ".git")) and shutil.which("git")
+        update = dlg.add_button("Update now", Gtk.ResponseType.ACCEPT) if git else None
+
+        def done(p, res):
+            try:
+                _, out, err = p.communicate_utf8_finish(res)
+                ok = p.get_successful()
+            except GLib.Error as e:
+                ok, out, err = False, "", str(e)
+            if ok:
+                # the new version may add hooks; the installer is safe to rerun and keeps a backup
+                spawn_quiet(["python3", os.path.join(HERE, "install-hooks.py")])
+                result.set_markup("<b>Updated.</b> Close and reopen SiteGoose Terminal to start the new version, "
+                                  "and restart running Claude Code / Codex sessions.")
+                self.update_btn.hide()
+            else:
+                last = ((err or out or "").strip().splitlines() or ["unknown error"])[-1]
+                result.set_text(f"Couldn't update: {last}\nTo update by hand: cd {HERE} && git pull")
+                update.set_sensitive(True)
+
+        def respond(d, r):
+            if r == 1:
+                Gtk.show_uri_on_window(self, page, Gdk.CURRENT_TIME)
+            elif r == Gtk.ResponseType.ACCEPT:
+                update.set_sensitive(False)
+                result.set_text("Updating…")
+                try:
+                    p = Gio.Subprocess.new(["git", "-C", HERE, "pull", "--ff-only"],
+                                           Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+                    p.communicate_utf8_async(None, None, done)
+                except GLib.Error as e:
+                    result.set_text(f"Couldn't update: {e.message}")
+                    update.set_sensitive(True)
+            else:
+                d.destroy()
+        dlg.connect("response", respond)
+        dlg.show_all()
 
     # ---- session ----
 
@@ -1125,6 +1265,7 @@ class App(Gtk.Window):
         self.show_recap = data.get("recap", True) is not False
         self.notify_on = data.get("notifications", True) is not False
         self.sound_on = data.get("sounds", True) is not False
+        self.update_on = data.get("update_check", True) is not False
         self.grid_mode = bool(data.get("grid"))
         self.mark_grid_btn()
         cur = data.get("current", 0)
@@ -1142,7 +1283,7 @@ class App(Gtk.Window):
             "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note, "grid": t.in_grid,
                       "recap": {"prompt": t.last_prompt, "time": t.prompt_time}} for t in self._tabs],
             "recap": self.show_recap,
-            "notifications": self.notify_on, "sounds": self.sound_on,
+            "notifications": self.notify_on, "sounds": self.sound_on, "update_check": self.update_on,
             "favourites": self.favourites, "favourite_colours": self.fav_colors, "snippets": self.snippets,
             "new_tab_agent": self.default_agent,
         }

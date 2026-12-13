@@ -1,0 +1,32 @@
+# What's new
+
+The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
+version is out. Each release's notes are its section below.
+
+## 1.1 (13 December 2026)
+
+- **Red "stopped" when Claude hits an error.** When an API error ends Claude's turn (e.g. "Connection lost
+  mid-response", a usage limit, needing to log in again), the tab turns red and the pop-up says why. Before, it
+  stayed orange "working" with no alert.
+- **Red "stuck?" when a session hangs.** A tab that's meant to be working, with nothing new on screen for
+  5 minutes, turns red and pings you.
+- **One ping per tab until you look.** A session that keeps waking up (background shells and agents finishing)
+  no longer pops up and sounds again and again; it pings again once you've looked at the tab.
+- **Click a pop-up to jump to its tab.** On Wayland the window now comes to the front, not only the tab behind it.
+- **Drag tabs to reorder them.** Dragging a tab used to move the whole window.
+- **Grid view:** an X on each square's top line closes it (shown on hover), and the square you're in has a clear
+  light frame.
+- **Favourite folders:** click a folder for a shell there, or the Claude / Codex / Gemini button beside it. No
+  more submenu.
+- **Snippets:** Ctrl+Shift+1…9 pastes snippet 1…9; Move up / down and Sort A–Z set the order.
+- **Updates:** the app tells you when a new version is out, shows what's new, and updates with one click.
+  Turn it off in the tab ▾ menu.
+
+After updating: run `./install.sh` again (the Update button does this for you), then restart running Claude
+Code / Codex sessions so they pick up the new error hook.
+
+## 1.0 (12 December 2026)
+
+First release: tabs that show whether your AI coding agent is working, needs you or is done; grid view; recap
+line; pop-ups and sounds; favourite folders; new tabs with your AI tool running; branching a Claude Code or
+Codex session; find; snippets; tab colours; drop or paste files to type their paths.

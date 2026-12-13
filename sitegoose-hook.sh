@@ -3,7 +3,13 @@
 [ -n "$SITEGOOSE_TAB_ID" ] && [ -n "$SITEGOOSE_TAB_DIR" ] || exit 0
 input=$(cat 2>/dev/null)   # hook JSON from stdin
 f="$SITEGOOSE_TAB_DIR/$SITEGOOSE_TAB_ID"
-if [ "$1" = clear ]; then rm -f "$f" "$f.session" "$f.agent"; exit 0; fi
+if [ "$1" = clear ]; then rm -f "$f" "$f.session" "$f.agent" "$f.error"; exit 0; fi
+# an API error ended the turn (StopFailure): keep its kind (rate_limit, server_error…) for the pop-up,
+# written before the status so the app finds it when it sees "failed"
+if [ "$1" = failed ]; then
+  err=$(printf '%s' "$input" | grep -o '"error" *: *"[a-z_]*"' | head -1 | sed 's/.*"\([a-z_]*\)"$/\1/')
+  printf '%s' "${err:-unknown}" > "$f.error"
+fi
 printf '%s' "$1" > "$f.tmp" && mv -f "$f.tmp" "$f"
 # remember the Claude session id so the tab can be branched
 sid=$(printf '%s' "$input" | grep -o '"session_id" *: *"[A-Za-z0-9-]*"' | head -1 | sed 's/.*"\([A-Za-z0-9-]*\)"$/\1/')

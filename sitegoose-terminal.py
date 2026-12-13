@@ -19,14 +19,26 @@ from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Gio, Pango
 STATUS_DIR = (os.path.join(os.environ["XDG_RUNTIME_DIR"], "sitegoose-terminal") if os.environ.get("XDG_RUNTIME_DIR")
               else os.path.join("/tmp", f"sitegoose-terminal-{os.getuid()}"))
 SESSION = os.path.join(GLib.get_user_config_dir(), "sitegoose-terminal", "session.json")
-STATUSES = ("working", "waiting", "done")
+# failed: an API error ended the turn (Claude's StopFailure hook), e.g. "Connection lost mid-response".
+# stuck: the hook says working, but nothing has changed on screen for STUCK_S; Claude's spinner
+# redraws every second while it's alive, so that much silence means it has hung.
+STATUSES = ("working", "waiting", "done", "failed", "stuck")
+STUCK_S = 300
 POLL_MS = 400
 AUTOSAVE_MS = 30000
 FONT = "JetBrains Mono 10.5"
-STATUS_COLORS = {"working": "#f5a623", "waiting": "#3b8beb", "done": "#2ecc71"}
+STATUS_COLORS = {"working": "#f5a623", "waiting": "#3b8beb", "done": "#2ecc71",
+                 "failed": "#ff3b30", "stuck": "#ff3b30"}
 WORD_MIN_WIDTH = 300  # px; narrower tabs show only the status dot
-BADGE = {"working": "working…", "waiting": "needs you", "done": "done"}
-NOTIFY = {"waiting": ("needs your input", "message"), "done": ("is done", "complete")}
+BADGE = {"working": "working…", "waiting": "needs you", "done": "done", "failed": "stopped", "stuck": "stuck?"}
+NOTIFY = {"waiting": ("needs your input", "message"), "done": ("is done", "complete"),
+          "failed": ("stopped with an error. Type to carry on", "dialog-warning"),
+          "stuck": ("has shown nothing new for 5 minutes. It may be stuck", "dialog-warning")}
+# the StopFailure hook's "error" field, in words for the pop-up
+ERROR_WORDS = {"rate_limit": "you hit a usage or rate limit", "overloaded": "the API is overloaded",
+               "authentication_failed": "it needs you to log in again", "billing_error": "a billing problem",
+               "server_error": "an API server error", "max_output_tokens": "its reply got too long",
+               "unknown": "an API error, e.g. the connection was lost"}
 
 BG = "#1e1f22"
 FG = "#d4d4d4"
@@ -72,6 +84,7 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-badge.b-working {{ background: #f5a623; color: #1a1a1a; }}
 .ct-badge.b-waiting {{ background: #3b8beb; color: #ffffff; }}
 .ct-badge.b-done    {{ background: #2ecc71; color: #1a1a1a; }}
+.ct-badge.b-failed, .ct-badge.b-stuck {{ background: #ff3b30; color: #ffffff; }}
 
 .ct-more {{
   background: none; border: none; box-shadow: none; color: #6b6e75;
@@ -310,6 +323,7 @@ class Tab(Gtk.Box):
         self.gen = None  # status from output detection
         self.busy_since = None
         self.worked = 0
+        self.error_kind = None  # what ended the turn, when the status is "failed"
         # what this tab has already pinged you about since you last looked at it: a session that
         # wakes up by itself (a background shell or agent finishing) is "done" again and again
         self.pinged = set()
@@ -751,6 +765,12 @@ class Tab(Gtk.Box):
                     self.file_status = f.read(32).strip() or None
                 if self.file_status == "turn-done":  # one-off "finished" event (Codex)
                     self.gen, self.busy_since, self.worked = "done", None, 99
+                if self.file_status == "failed":  # the hook saved the error's kind beside it
+                    try:
+                        with open(self.status_file + ".error") as f:
+                            self.error_kind = f.read(40).strip() or None
+                    except Exception:
+                        self.error_kind = None
         except FileNotFoundError:
             self.file_status, self.mtime = None, 0
         except Exception:
@@ -809,11 +829,14 @@ class Tab(Gtk.Box):
         if hooked:
             self.gen = None  # a full hook (Claude) owns the status; drop detection meanwhile
         status = hooked or self.gen
+        if hooked == "working" and time.monotonic() - max(self.last_out, self.last_in) > STUCK_S:
+            status = "stuck"  # back to "working" as soon as anything shows again
         if status != self.status:
             self.status = status
             self.set_status(status)
             # detected "done" only pings after real work, not after every short command
-            if status == "waiting" or (status == "done" and (hooked == "done" or self.worked >= 5)):
+            if status in ("waiting", "failed", "stuck") or (
+                    status == "done" and (hooked == "done" or self.worked >= 5)):
                 self.app.notify(self, status)
             self.worked = 0
 
@@ -835,7 +858,8 @@ class Tab(Gtk.Box):
             return None
 
     def kill(self):
-        for path in (self.status_file, self.status_file + ".session", self.status_file + ".prompt"):
+        for path in (self.status_file, self.status_file + ".session", self.status_file + ".prompt",
+                     self.status_file + ".error"):
             try:
                 os.unlink(path)
             except Exception:
@@ -1665,6 +1689,8 @@ class App(Gtk.Window):
             return  # told you once already; again only after you've looked at the tab
         tab.pinged.add(status)
         text, sound = NOTIFY[status]
+        if status == "failed":
+            text = f"stopped: {ERROR_WORDS.get(tab.error_kind, 'an API error')}. Type to carry on"
         n = self._tabs.index(tab) + 1
         if self.notify_on:
             # clicking the pop-up brings this tab up and flashes it

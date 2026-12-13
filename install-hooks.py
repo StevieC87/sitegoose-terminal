@@ -11,7 +11,7 @@ CLAUDE = os.path.expanduser("~/.claude/settings.json")
 CODEX = os.path.expanduser("~/.codex/config.toml")
 WANT = [("UserPromptSubmit", None, "working"), ("PostToolUse", None, "working"),
         ("Notification", "permission_prompt|elicitation_dialog", "waiting"),
-        ("Stop", None, "done"), ("SessionEnd", None, "clear")]
+        ("Stop", None, "done"), ("StopFailure", None, "failed"), ("SessionEnd", None, "clear")]
 remove = "--remove" in sys.argv
 
 

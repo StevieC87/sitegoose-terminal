@@ -86,7 +86,8 @@ To update by hand: `cd sitegoose-terminal && git pull && ./install.sh`
 | Ctrl+Shift+PgUp / PgDn | Move the tab left / right |
 | Ctrl+Shift+F | Find in the tab (Enter / Shift+Enter: next / previous, Esc: close) |
 | F11 | Full screen |
-| Ctrl+Shift+C / V | Copy / paste |
+| Ctrl+Shift+C / V, or right-click | Copy / paste |
+| Ctrl+C / Ctrl+V | Copy when text is selected (otherwise Ctrl+C stops the program) / paste |
 | Ctrl+Shift+1…9 | Paste snippet 1…9 (their order in the snippets menu: ▲ ▼ arrows, Sort A–Z) |
 | Ctrl + / − / 0 | Zoom in / out / reset |
 | Ctrl+click a link / path | Open link in browser · open folder · show file in its folder |

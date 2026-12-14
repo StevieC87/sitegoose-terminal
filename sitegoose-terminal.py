@@ -349,6 +349,17 @@ def paste_paths(term, uris):
         term.grab_focus()
 
 
+def paste_clipboard(term):
+    """Paste into the terminal: copied files as their paths, a screenshot as Ctrl+V for Claude/Codex."""
+    clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    if clip.wait_is_uris_available():  # files copied in Files: paste their paths
+        paste_paths(term, clip.wait_for_uris())
+    elif clip.wait_is_image_available() and not clip.wait_is_text_available():
+        term.feed_child(b"\x16")  # a screenshot: send Ctrl+V so Claude/Codex reads the image itself
+    else:
+        term.paste_clipboard()
+
+
 class Tab(Gtk.Box):
     def __init__(self, app, cwd, name=None, color=None, greet=False, cmd=None, note=None, recap=None,
                  resume=None):
@@ -408,6 +419,8 @@ class Tab(Gtk.Box):
             except Exception:
                 pass
         self.term.connect("button-press-event", self.on_term_click)
+        self.term.connect("button-release-event", self.on_term_release)
+        self.term_rpress = False
         # drop files on the terminal: their paths are typed in (Claude Code reads PDFs, images etc. from a path)
         self.term.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
         self.term.drag_dest_add_uri_targets()
@@ -495,11 +508,11 @@ class Tab(Gtk.Box):
         self.title.set_ellipsize(Pango.EllipsizeMode.END)
         self.title.set_width_chars(4)
         self.title.set_hexpand(True)
-        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        self.close = close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
         close.get_style_context().add_class("ct-close")
         close.set_valign(Gtk.Align.CENTER)
         close.connect("clicked", lambda *_: self.request_close())
-        inner = Gtk.Box(spacing=8)
+        self.inner = inner = Gtk.Box(spacing=8)
         inner.set_margin_start(14)  # EventBox ignores CSS padding
         inner.set_margin_end(4)
         inner.pack_start(self.num, False, False, 0)
@@ -551,6 +564,9 @@ class Tab(Gtk.Box):
         self.claim_drag = Gtk.GestureDrag.new(self.button)
         self.claim_drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         self.button.show_all()
+        # set_compact hides these; keep the window's show_all from bringing them back
+        self.more.set_no_show_all(True)
+        close.set_no_show_all(True)
         for w in (self.button, self):
             w.get_style_context().add_provider(
                 self.color_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
@@ -572,6 +588,9 @@ class Tab(Gtk.Box):
                               self.on_spawned)
 
     def on_term_click(self, term, ev):
+        if ev.button == 3 and ev.type == Gdk.EventType.BUTTON_PRESS:
+            self.term_rpress = True  # menu opens on release, so right-drag can move the window
+            return True
         if ev.button != 1 or not (ev.state & Gdk.ModifierType.CONTROL_MASK):
             return False
         link = term.hyperlink_check_event(ev)
@@ -581,6 +600,22 @@ class Tab(Gtk.Box):
             return True
         target = (term.match_check_event(ev) or (None,))[0]
         return bool(target) and open_target(target, self.cwd())
+
+    def on_term_release(self, term, ev):
+        if ev.button != 3 or not self.term_rpress:
+            return False
+        self.term_rpress = False
+        menu = Gtk.Menu()
+        for label, fn, ok in (("Copy", lambda: term.copy_clipboard_format(Vte.Format.TEXT), term.get_has_selection()),
+                              ("Paste", lambda: paste_clipboard(term), True),
+                              ("Select all", term.select_all, True)):
+            item = Gtk.MenuItem(label=label, sensitive=ok)
+            item.connect("activate", lambda _, fn=fn: (fn(), term.grab_focus()))
+            menu.append(item)
+        menu.show_all()
+        menu.attach_to_widget(term, None)
+        menu.popup_at_pointer(ev)
+        return True
 
     def wrapped_paths(self, term, ev):
         """Paths under the click that the program broke onto the next line itself (Claude Code puts a
@@ -799,6 +834,15 @@ class Tab(Gtk.Box):
             self.auto_title = t
             if not self.name:
                 self.title.set_text(t)
+
+    def set_compact(self, on, active):
+        """Narrow tabs: no ▾ (right-click has the menu), × only on the active tab, a shorter title."""
+        self.more.set_visible(not on)
+        self.close.set_visible(not on or active)
+        self.title.set_width_chars(1 if on else 4)
+        self.edit.set_width_chars(1 if on else 4)
+        self.inner.set_spacing(4 if on else 8)
+        self.inner.set_margin_start(8 if on else 14)
 
     def on_tab_size(self, w, alloc):
         wide = alloc.width >= WORD_MIN_WIDTH
@@ -1206,6 +1250,9 @@ class App(Gtk.Window):
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         self.strip = Gtk.Box(homogeneous=True, hexpand=True)  # tabs share the width equally
+        self.strip.connect("size-allocate", lambda w, a: self.fit_tabs(a.width))
+        self.compact = False  # tabs too narrow for their full contents (fit_tabs)
+        self.full_tab_min = 0  # px a tab needs with everything showing
         self.add_btn = add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
         add.get_style_context().add_class("ct-add")
         add.connect("clicked", lambda *_: self.new_tab(cmd=self.default_agent))
@@ -1561,9 +1608,24 @@ class App(Gtk.Window):
         if focus:  # later, unless a double-click has started a rename meanwhile
             GLib.idle_add(lambda: tab.editing or tab.term.grab_focus() or False)
 
+    def fit_tabs(self, width):
+        """Switch tabs to compact a little before they hit their full minimum width, so the
+        window can keep shrinking (it can never go below what the tabs ask for)."""
+        if not self._tabs:
+            return
+        if not self.compact:
+            self.full_tab_min = max(t.button.get_preferred_width()[0] for t in self._tabs)
+        per = width / len(self._tabs)
+        compact = per < self.full_tab_min + (24 if self.compact else 16)  # gap so it doesn't flicker
+        if compact != self.compact:
+            self.compact = compact
+            # equal widths would make every tab as wide as the active one with its ×
+            GLib.idle_add(lambda: self.strip.set_homogeneous(not compact) or self.renumber() or False)  # not during allocation
+
     def renumber(self):
         for i, t in enumerate(self._tabs):
             t.set_num(str(i + 1))
+            t.set_compact(self.compact, t is self.cur)
             for w in (t.button, t):
                 ctx = w.get_style_context()
                 (ctx.add_class if t is self.cur else ctx.remove_class)("active")
@@ -1585,6 +1647,7 @@ class App(Gtk.Window):
         self.strip.pack_start(tab.button, True, True, 0)
         self._tabs.append(tab)
         self.cur = tab
+        self.renumber()
         if save:
             self.layout()
             self.select(tab)
@@ -2007,7 +2070,7 @@ class App(Gtk.Window):
         ev = g.get_last_event(g.get_current_sequence())
         g.set_state(Gtk.EventSequenceState.CLAIMED)
         for t in self._tabs:
-            t.rpress = False
+            t.rpress = t.term_rpress = False
         if ev:
             ok, xr, yr = ev.get_root_coords()
             self.begin_move_drag(3, int(xr), int(yr), ev.get_time())
@@ -2143,14 +2206,7 @@ class App(Gtk.Window):
             if k == Gdk.KEY_c and cur:
                 cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
             if k == Gdk.KEY_v and cur:
-                clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-                if clip.wait_is_uris_available():  # files copied in Files: paste their paths
-                    paste_paths(cur.term, clip.wait_for_uris())
-                elif clip.wait_is_image_available() and not clip.wait_is_text_available():
-                    cur.term.feed_child(b"\x16")  # a screenshot: send Ctrl+V so Claude/Codex reads the image itself
-                else:
-                    cur.term.paste_clipboard()
-                return True
+                paste_clipboard(cur.term); return True
             if k == Gdk.KEY_f and cur:
                 cur.open_find(); return True
             if k == Gdk.KEY_q:
@@ -2165,6 +2221,12 @@ class App(Gtk.Window):
             else:
                 self.fullscreen()
             return True
+        # Ctrl+C copies when text is selected (and clears it, so the next one interrupts); else it goes to the program
+        if mods == ctrl and k == Gdk.KEY_c and cur and cur.term.is_focus() and cur.term.get_has_selection():
+            cur.term.copy_clipboard_format(Vte.Format.TEXT)
+            cur.term.unselect_all(); return True
+        if mods == ctrl and k == Gdk.KEY_v and cur and cur.term.is_focus():
+            paste_clipboard(cur.term); return True
         if mods == ctrl and k == Gdk.KEY_w and cur:
             cur.request_close(); return True
         if mods == ctrl and k == Gdk.KEY_Tab:

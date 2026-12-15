@@ -508,7 +508,7 @@ class Tab(Gtk.Box):
         self.title.set_ellipsize(Pango.EllipsizeMode.END)
         self.title.set_width_chars(4)
         self.title.set_hexpand(True)
-        self.close = close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        self.close_btn = close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
         close.get_style_context().add_class("ct-close")
         close.set_valign(Gtk.Align.CENTER)
         close.connect("clicked", lambda *_: self.request_close())
@@ -838,7 +838,7 @@ class Tab(Gtk.Box):
     def set_compact(self, on, active):
         """Narrow tabs: no ▾ (right-click has the menu), × only on the active tab, a shorter title."""
         self.more.set_visible(not on)
-        self.close.set_visible(not on or active)
+        self.close_btn.set_visible(not on or active)
         self.title.set_width_chars(1 if on else 4)
         self.edit.set_width_chars(1 if on else 4)
         self.inner.set_spacing(4 if on else 8)

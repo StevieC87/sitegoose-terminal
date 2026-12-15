@@ -3,6 +3,15 @@
 The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
 version is out. Each release's notes are its section below.
 
+## 1.3 (15 December 2026)
+
+- **Closing a tab works again.** Clicking a tab's ×, middle-clicking it, "Close tab" and "Close other tabs"
+  could do nothing, e.g. on a tab whose SSH connection had timed out. They all close the tab now.
+- **Narrow windows get compact tabs.** When the window is narrow, tabs drop the ▾ button (right-click a tab for
+  its menu), only the active tab shows its ×, and titles get more room.
+- **Right-click to copy and paste** in the terminal.
+- **Ctrl+C copies when text is selected**, and stops the program as usual when nothing is. Ctrl+V pastes.
+
 ## 1.2 (13 December 2026)
 
 - **Your Claude and Codex conversations come back.** Close the app or restart your computer, and each tab

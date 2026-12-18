@@ -31,11 +31,12 @@ p = " ".join(str(msgs[-1] if msgs else "").split())[:300]
 if p:
     open(f + ".prompt.tmp", "w").write(p)' "$2" "$f" 2>/dev/null && [ -f "$f.prompt.tmp" ] && mv -f "$f.prompt.tmp" "$f.prompt"
 fi
-# remember your last request, for the tab's one-line recap
+# remember your last request, for the tab's one-line recap; not Claude's own wake-ups when a
+# background shell or agent finishes, which come in as prompts too
 case "$input" in
   *'"UserPromptSubmit"'*)
-    printf '%s' "$input" | python3 -c 'import json,sys
+    printf '%s' "$input" | python3 -c 'import json,re,sys
 p = " ".join(str(json.load(sys.stdin).get("prompt") or "").split())[:300]
-p and open(sys.argv[1] + ".tmp", "w").write(p)' "$f.prompt" 2>/dev/null && mv -f "$f.prompt.tmp" "$f.prompt" 2>/dev/null ;;
+p and not re.match(r"<(task-notification|agent-message)\b", p) and open(sys.argv[1] + ".tmp", "w").write(p)' "$f.prompt" 2>/dev/null && mv -f "$f.prompt.tmp" "$f.prompt" 2>/dev/null ;;
 esac
 exit 0

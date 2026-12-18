@@ -834,6 +834,7 @@ class Tab(Gtk.Box):
             self.auto_title = t
             if not self.name:
                 self.title.set_text(t)
+            self.update_recap()  # the hover text leads with the title
 
     def set_compact(self, on, active):
         """Narrow tabs: no ▾ (right-click has the menu), × only on the active tab, a shorter title."""
@@ -976,6 +977,8 @@ class Tab(Gtk.Box):
             parts.append(f"<span alpha='60%'>{esc(self.usage)}</span>")
         self.recap.set_markup("   ".join(parts))
         tip = [self.label()]
+        if self.name and self.auto_title not in (self.name, "shell"):
+            tip.append(self.auto_title)  # your name hides the program's own title on the tab
         if where:
             tip.append(where)
         if self.last_prompt:
@@ -1004,10 +1007,26 @@ class Tab(Gtk.Box):
             if self.read_usage():
                 self.update_recap()
             # detected "done" only pings after real work, not after every short command
-            if status in ("waiting", "failed", "stuck") or (
-                    status == "done" and (hooked == "done" or self.worked >= 5)):
+            if status == "done" and hooked == "done":
+                GLib.timeout_add(1200, self.ping_done)  # once Claude has drawn its "Waiting for…" line
+            elif status in ("waiting", "failed", "stuck") or (status == "done" and self.worked >= 5):
                 self.app.notify(self, status)
             self.worked = 0
+
+    def ping_done(self):
+        """A session still waiting on background agents or shells isn't done: each one finishing
+        wakes Claude for a short turn of its own, which shouldn't ping you. The last one does."""
+        if self.status == "done" and not self.background_running():
+            self.app.notify(self, "done")
+        return False
+
+    def background_running(self):
+        """Claude shows "Waiting for 12 background agents to finish" while any are still going."""
+        term, adj = self.term, self.term.get_vadjustment()
+        top = int(adj.get_upper() - adj.get_page_size())  # the live screen, even if you scrolled up
+        text = term.get_text_range_format(Vte.Format.TEXT, top, 0, top + term.get_row_count() - 1,
+                                          term.get_column_count() - 1)[0] or ""
+        return re.search(r"Waiting for \d+ background", text) is not None
 
     def session_agent(self):
         """Which tool recorded the session: "Codex" if its hook wrote .agent, else "Claude"."""
@@ -1249,6 +1268,7 @@ class App(Gtk.Window):
         # tabs live in the title bar, like Tabby
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
+        header.props.spacing = 0
         self.strip = Gtk.Box(homogeneous=True, hexpand=True)  # tabs share the width equally
         self.strip.connect("size-allocate", lambda w, a: self.fit_tabs(a.width))
         self.compact = False  # tabs too narrow for their full contents (fit_tabs)
@@ -1294,8 +1314,8 @@ class App(Gtk.Window):
         bar.pack_start(self.snip_btn, False, False, 0)
         bar.pack_start(self.grid_btn, False, False, 0)
         bar.pack_start(self.update_btn, False, False, 0)
-        grip = Gtk.Box()  # empty title-bar space: grab here to move the window
-        grip.set_size_request(48, -1)
+        grip = Gtk.Box()  # keeps the buttons off the window controls; the room goes to the tabs
+        grip.set_size_request(8, -1)  # (right-drag anywhere moves the window)
         bar.pack_start(grip, False, False, 0)
         header.set_custom_title(bar)
         self.set_titlebar(header)
@@ -1667,6 +1687,11 @@ class App(Gtk.Window):
     def branch(self, tab, sid):
         """New tab with a fork of this tab's Claude Code or Codex session: same context, separate future."""
         if not sid:
+            return
+        # the copy sees agents that were started but never reported back, and may start the job again
+        if tab.background_running() and not self.confirm(
+                f"“{tab.label()}” still has background work running (agents or shells).",
+                "A branch may start that work again. Branching after they finish is safer.", "Branch anyway"):
             return
         codex = tab.session_agent() == "Codex"
         base = re.sub(r"^\W+", "", tab.label()) or ("codex" if codex else "claude")  # drop Claude's spinner glyph

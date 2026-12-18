@@ -3,6 +3,17 @@
 The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
 version is out. Each release's notes are its section below.
 
+## 1.3.1 (18 December 2026)
+
+- **The window no longer gets stuck in the grid.** Clicking the line at the top of a grid square could make the
+  window taller than the screen, so it couldn't be resized or maximized. The opened line now shows up to 4 lines.
+- **"Done" pings wait for background work.** While Claude is still waiting on background agents or shells, it no
+  longer pings you each time one finishes, only when the last one is done.
+- **Branching warns about background work.** Branching a tab while its agents or shells are still running asks
+  first, since the branch may start that work again.
+- **Roomier tabs.** The tab bar gives more of its width to the tabs.
+- **Hover a tab you renamed** to also see the program's own title.
+
 ## 1.3 (15 December 2026)
 
 - **Closing a tab works again.** Clicking a tab's ×, middle-clicking it, "Close tab" and "Close other tabs"

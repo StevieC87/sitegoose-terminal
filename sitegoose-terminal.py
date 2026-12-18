@@ -142,7 +142,7 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # this copy's version; a GitHub release tagged higher (v1.2…) shows the Update button. Bump it,
 # add the CHANGELOG.md entry and publish the release together (README, "Releasing").
-VERSION = "1.3"
+VERSION = "1.3.1"
 REPO = "StevieC87/sitegoose-terminal"
 UPDATE_EVERY_S = 86400  # once a day, and 15 s after start
 # what the terminal sends a program on its own: focus in / out, and mouse clicks and wheel (SGR or X10)

@@ -1129,7 +1129,8 @@ class Tab(Gtk.Box):
         self.recap_open = not self.recap_open
         self.recap.set_line_wrap(self.recap_open)
         self.recap.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        self.recap.set_ellipsize(Pango.EllipsizeMode.NONE if self.recap_open else Pango.EllipsizeMode.END)
+        # capped at a few lines: unlimited wrapping in a narrow grid square made the window taller than the screen
+        self.recap.set_lines(4 if self.recap_open else -1)
         self.update_recap()
 
     def on_pane_press(self, w, ev):
@@ -1555,8 +1556,9 @@ class App(Gtk.Window):
         if len(widgets) == 1:
             return widgets[0]
         p = Gtk.Paned(orientation=orient)
-        p.pack1(widgets[0], True, False)
-        p.pack2(self.chain(widgets[1:], orient), True, False)
+        # shrink=True: squares never add up to a minimum bigger than the screen (that froze the window size)
+        p.pack1(widgets[0], True, True)
+        p.pack2(self.chain(widgets[1:], orient), True, True)
         n = len(widgets)
 
         def first_size(p, alloc):

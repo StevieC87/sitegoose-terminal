@@ -253,6 +253,10 @@ def open_target(text, cwd):
     folder (selected). True if something was opened."""
     text = text.strip().strip("'\"`")
     try:
+        if text.lower().startswith("file://"):  # a marked file link: treat it as the path it names
+            text = Gio.File.new_for_uri(text).get_path() or ""
+            if not text:
+                return False
         if re.match(r"^[a-z][a-z0-9+.-]*://", text, re.I):
             Gio.AppInfo.launch_default_for_uri(text, None)
             return True
@@ -594,8 +598,8 @@ class Tab(Gtk.Box):
         if ev.button != 1 or not (ev.state & Gdk.ModifierType.CONTROL_MASK):
             return False
         link = term.hyperlink_check_event(ev)
-        if link:
-            return open_target(link, self.cwd())
+        if link and open_target(link, self.cwd()):
+            return True  # a marked link that doesn't open (e.g. half a wrapped path) falls through
         if any(open_target(c, self.cwd()) for c in self.wrapped_paths(term, ev)):
             return True
         target = (term.match_check_event(ev) or (None,))[0]

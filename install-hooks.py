@@ -4,19 +4,22 @@
 Keeps all your other settings, backs files up first, and is safe to rerun.
 The hook does nothing outside SiteGoose Terminal, so your other terminals are unaffected.
 """
-import json, os, shutil, sys
+import json, os, shlex, shutil, sys
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sitegoose-hook.sh")
+GUARD = os.path.join(os.path.dirname(HOOK), "secret-guard.py")
 CLAUDE = os.path.expanduser("~/.claude/settings.json")
 CODEX = os.path.expanduser("~/.codex/config.toml")
 WANT = [("UserPromptSubmit", None, "working"), ("PostToolUse", None, "working"),
         ("Notification", "permission_prompt|elicitation_dialog", "waiting"),
         ("Stop", None, "done"), ("StopFailure", None, "failed"), ("SessionEnd", None, "clear")]
+# Secret Guard: hides secret env variables and blocks reading secret files
+WANT_GUARD = [("SessionStart", None), ("PreToolUse", "Bash|Monitor|Read|Grep")]
 remove = "--remove" in sys.argv
 
 
 def ours(h):
-    return "sitegoose-hook.sh" in h.get("command", "")
+    return any(x in h.get("command", "") for x in ("sitegoose-hook.sh", "/secret-guard.py"))
 
 
 def claude():
@@ -36,10 +39,15 @@ def claude():
     if not remove:
         for ev, matcher, arg in WANT:
             groups = hooks.setdefault(ev, [])
-            g = {"hooks": [{"type": "command", "command": f"{HOOK} {arg}", "timeout": 3}]}
+            g = {"hooks": [{"type": "command", "command": f"{shlex.quote(HOOK)} {arg}", "timeout": 3}]}
             if matcher:
                 g["matcher"] = matcher
             groups.append(g)
+        for ev, matcher in WANT_GUARD:
+            g = {"hooks": [{"type": "command", "command": shlex.quote(GUARD), "timeout": 5}]}
+            if matcher:
+                g["matcher"] = matcher
+            hooks.setdefault(ev, []).append(g)
     tmp = CLAUDE + ".tmp"
     json.dump(d, open(tmp, "w"), indent=2)
     os.replace(tmp, CLAUDE)

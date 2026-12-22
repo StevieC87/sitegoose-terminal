@@ -60,6 +60,20 @@ Moved the folder? Run `./install.sh` again and it re-points the app menu and hoo
 
 To remove: `./uninstall.sh`
 
+## Secret Guard
+
+AI tools read files and command output freely, and whatever they read is sent to the AI provider. In
+SiteGoose Terminal tabs, Secret Guard keeps the usual secrets out of Claude Code's view. It's on by default:
+
+- **Env variables** that look secret (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `DATABASE_URL`…) are unset for
+  the commands Claude runs. Claude itself and your own shell keep them. Need Claude to use one, such as `GH_TOKEN`?
+  Tick it in the tab ▾ menu → *Variables Claude may see*, then start a new Claude session.
+- **Secret files** can't be read: `.env` files, private keys, `~/.ssh`, `~/.aws` and other login files. Claude gets the
+  variable names in a `.env`, never the values. `.env.example` files stay readable.
+
+It stops accidental leaks; it is not a sandbox. A script Claude runs can still load your `.env` and print it, and a
+file you hand over yourself with `@.env` is sent. Claude Code only for now. Turn it off in any tab's ▾ menu.
+
 ## Updates
 
 Once a day the app asks GitHub for this project's latest release. That one request is all it sends: no

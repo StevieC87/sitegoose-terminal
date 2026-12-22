@@ -19,6 +19,7 @@ from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Gio, Pango
 STATUS_DIR = (os.path.join(os.environ["XDG_RUNTIME_DIR"], "sitegoose-terminal") if os.environ.get("XDG_RUNTIME_DIR")
               else os.path.join("/tmp", f"sitegoose-terminal-{os.getuid()}"))
 SESSION = os.path.join(GLib.get_user_config_dir(), "sitegoose-terminal", "session.json")
+GUARD = os.path.join(os.path.dirname(SESSION), "guard.json")  # Secret Guard settings, read by secret-guard.py
 # failed: an API error ended the turn (Claude's StopFailure hook), e.g. "Connection lost mid-response".
 # stuck: the hook says working, but nothing has changed on screen for STUCK_S; Claude's spinner
 # redraws every second while it's alive, so that much silence means it has hung.
@@ -142,7 +143,7 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # this copy's version; a GitHub release tagged higher (v1.2…) shows the Update button. Bump it,
 # add the CHANGELOG.md entry and publish the release together (README, "Releasing").
-VERSION = "1.3.1"
+VERSION = "1.4"
 REPO = "StevieC87/sitegoose-terminal"
 UPDATE_EVERY_S = 86400  # once a day, and 15 s after start
 # what the terminal sends a program on its own: focus in / out, and mouse clicks and wheel (SGR or X10)
@@ -333,6 +334,27 @@ def status_dir():
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise SystemExit(f"SiteGoose Terminal: {STATUS_DIR} is not a folder owned by you; remove it and retry")
     os.chmod(STATUS_DIR, 0o700)
+
+
+def read_guard():
+    """Secret Guard settings: (on, env variables Claude may see)."""
+    try:
+        with open(GUARD) as f:
+            d = json.load(f)
+        keep = d.get("keep")
+        return d.get("on") is not False, [k for k in keep if isinstance(k, str)] if isinstance(keep, list) else []
+    except Exception:
+        return True, []
+
+
+def write_guard(on, keep):
+    try:
+        os.makedirs(os.path.dirname(GUARD), exist_ok=True)
+        with open(GUARD + ".tmp", "w") as f:
+            json.dump({"on": on, "keep": sorted(set(keep))}, f, indent=1)
+        os.replace(GUARD + ".tmp", GUARD)
+    except Exception:
+        pass
 
 
 def spawn_quiet(argv):
@@ -769,6 +791,21 @@ class Tab(Gtk.Box):
             chk.connect("toggled", lambda c, a=attr: (setattr(self.app, a, c.get_active()), self.app.save_soon(),
                         self.app.update_btn.set_visible(bool(self.app.update) and self.app.update_on)))
             menu.append(chk)
+        guard_on, keep = read_guard()
+        guard = Gtk.CheckMenuItem(label="Secret Guard: hide keys and .env files from Claude")
+        guard.set_active(guard_on)
+        guard.connect("toggled", lambda c: write_guard(c.get_active(), read_guard()[1]))
+        menu.append(guard)
+        names = sorted(set(self.hidden_vars()) | set(keep))
+        if guard_on and names:
+            seen = Gtk.Menu()
+            for name in names:
+                chk = Gtk.CheckMenuItem(label=name.replace("_", "__"))  # a single _ would be a menu shortcut
+                chk.set_use_underline(True)
+                chk.set_active(name in keep)
+                chk.connect("toggled", lambda c, n=name: self.set_seen(n, c.get_active()))
+                seen.append(chk)
+            add("Variables Claude may see (from its next session)", lambda: None).set_submenu(seen)
         if self.app.update:
             add(f"Update to {self.app.update[0].lstrip('v')} (what's new)…", self.app.show_update)
         menu.append(Gtk.SeparatorMenuItem())
@@ -779,6 +816,18 @@ class Tab(Gtk.Box):
             menu.popup_at_pointer(ev)
         else:
             menu.popup_at_widget(self.more, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def hidden_vars(self):
+        """Names of the env variables Secret Guard hid from this tab's Claude session."""
+        try:
+            with open(self.status_file + ".hidden") as f:
+                return f.read().split()
+        except Exception:
+            return []
+
+    def set_seen(self, name, on):
+        guard_on, keep = read_guard()
+        write_guard(guard_on, [k for k in keep if k != name] + ([name] if on else []))
 
     def rename(self):
         """Edit the name right in the tab: Enter saves, Esc cancels, empty = automatic."""
@@ -1116,7 +1165,7 @@ class Tab(Gtk.Box):
 
     def kill(self):
         for path in [self.status_file] + [self.status_file + x for x in
-                                          (".session", ".prompt", ".error", ".agent", ".wait")]:
+                                          (".session", ".prompt", ".error", ".agent", ".wait", ".hidden")]:
             try:
                 os.unlink(path)
             except Exception:

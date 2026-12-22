@@ -3,6 +3,16 @@
 The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
 version is out. Each release's notes are its section below.
 
+## 1.4 (22 December 2026)
+
+- **Secret Guard keeps your keys out of Claude's view.** In SiteGoose Terminal tabs, env variables that look like
+  keys, tokens or passwords are hidden from the commands Claude Code runs, and it can't open `.env` files, private
+  keys or saved logins. It still sees the variable names in a `.env`, so it can write code that uses them. On by
+  default; the tab ▾ menu turns it off or lets Claude see chosen variables. It stops accidental leaks, but a script
+  Claude runs can still read those files. Claude Code only for now; restart your Claude sessions to start it.
+- **Ctrl+click works on every path split over two lines.** A path that filled the whole width of the window lost a
+  character, so nothing opened.
+
 ## 1.3.1 (18 December 2026)
 
 - **The window no longer gets stuck in the grid.** Clicking the line at the top of a grid square could make the

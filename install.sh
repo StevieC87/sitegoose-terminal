@@ -11,7 +11,7 @@ if ! python3 -c "import gi; gi.require_version('Gtk','3.0'); gi.require_version(
   exit 1
 fi
 
-chmod +x "$DIR/sitegoose-terminal.py" "$DIR/sitegoose-hook.sh" "$DIR/install-hooks.py"
+chmod +x "$DIR/sitegoose-terminal.py" "$DIR/sitegoose-hook.sh" "$DIR/install-hooks.py" "$DIR/secret-guard.py"
 
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/sitegoose-terminal.desktop" <<DESKTOP

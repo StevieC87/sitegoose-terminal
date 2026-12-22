@@ -633,7 +633,7 @@ class Tab(Gtk.Box):
         def line(r):
             if r < 0:
                 return None
-            text = term.get_text_range_format(Vte.Format.TEXT, r, 0, r, cols - 1)[0]
+            text = term.get_text_range_format(Vte.Format.TEXT, r, 0, r, cols)[0]  # end column is exclusive
             return None if text is None else text.rstrip("\n").rstrip()
 
         here = line(row)

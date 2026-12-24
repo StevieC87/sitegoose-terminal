@@ -6,9 +6,10 @@ For exact status, each tab exports SITEGOOSE_TAB_ID and agent hooks (sitegoose-h
 write working / waiting / done to $SITEGOOSE_TAB_DIR/<id>; the app polls those files.
 Status shows as a coloured dot (or word, if the tab is wide) on the tab; your own tab colour (▾ menu) is the
 bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom are
-saved to ~/.config/sitegoose-terminal/session.json.
+saved to ~/.config/sitegoose-terminal/session.json. A window opened while another is running starts
+fresh with one tab; only the first window's tabs are saved.
 """
-import glob, json, math, os, re, shlex, shutil, signal, stat, threading, time, urllib.parse, urllib.request, uuid
+import fcntl, glob, json, math, os, re, shlex, shutil, signal, stat, threading, time, urllib.parse, urllib.request, uuid
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
@@ -334,6 +335,30 @@ def status_dir():
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise SystemExit(f"SiteGoose Terminal: {STATUS_DIR} is not a folder owned by you; remove it and retry")
     os.chmod(STATUS_DIR, 0o700)
+
+
+def lock_file(name, wait):
+    """Lock a file next to session.json; None if another window holds it. Closing the file (or exiting) unlocks it."""
+    f = None
+    try:
+        os.makedirs(os.path.dirname(SESSION), exist_ok=True)
+        f = open(os.path.join(os.path.dirname(SESSION), name), "w")
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
+    except OSError:
+        return f or open(os.devnull)  # no locking here (some network folders): carry on without it
+
+
+def read_session():
+    try:
+        with open(SESSION) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}  # no session yet, or a broken file: start fresh
 
 
 def read_guard():
@@ -1493,14 +1518,10 @@ class App(Gtk.Window):
     # ---- session ----
 
     def restore(self):
-        data = {}
-        try:
-            with open(SESSION) as f:
-                data = json.load(f)
-        except Exception:
-            pass  # no session yet, or a broken file: start fresh
-        if not isinstance(data, dict):
-            data = {}
+        data = read_session()
+        # held until this window exits: a window opened meanwhile starts fresh and leaves the saved tabs alone
+        self.session_lock = lock_file("window.lock", wait=False)
+        self.load_settings(data)
         try:
             w, h = (int(v) for v in data.get("size"))
             self.set_default_size(min(max(w, 300), 10000), min(max(h, 200), 10000))
@@ -1510,8 +1531,7 @@ class App(Gtk.Window):
             self.scale = min(3.0, max(0.5, float(data.get("scale", 1.0))))
         except Exception:
             pass
-        self.resume_on = data.get("resume_sessions", True) is not False
-        tabs = data.get("tabs")
+        tabs = data.get("tabs") if self.session_lock else None
         for t in tabs if isinstance(tabs, list) else []:
             if not isinstance(t, dict):
                 continue
@@ -1537,6 +1557,17 @@ class App(Gtk.Window):
             self._tabs[-1].in_grid = t.get("grid", True) is not False
         if not self._tabs:
             self.new_tab(os.getcwd(), save=False, inherit=False)
+        self.grid_mode = bool(self.session_lock and data.get("grid"))
+        self.mark_grid_btn()
+        cur = data.get("current", 0)
+        if isinstance(cur, int) and 0 <= cur < len(self._tabs):
+            self.cur = self._tabs[cur]
+        self.layout()
+        self.select(self.cur)
+
+    def load_settings(self, data):
+        """The settings all windows share: favourites, snippets, switches."""
+        self.resume_on = data.get("resume_sessions", True) is not False
         favs = data.get("favourites")
         self.favourites = [f for f in favs if isinstance(f, str)][:50] if isinstance(favs, list) else []
         cols = data.get("favourite_colours")
@@ -1553,38 +1584,60 @@ class App(Gtk.Window):
         self.notify_on = data.get("notifications", True) is not False
         self.sound_on = data.get("sounds", True) is not False
         self.update_on = data.get("update_check", True) is not False
-        self.grid_mode = bool(data.get("grid"))
-        self.mark_grid_btn()
-        cur = data.get("current", 0)
-        if isinstance(cur, int) and 0 <= cur < len(self._tabs):
-            self.cur = self._tabs[cur]
-        self.layout()
-        self.select(self.cur)
+        self.known_settings = self.settings()
 
-    def save(self):
-        self.save_id = 0
-        w, h = self.get_size()
-        data = {
-            "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
-            "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
-            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note, "grid": t.in_grid,
-                      "recap": {"prompt": t.last_prompt, "time": t.prompt_time}, "resume": t.resume_info()}
-                     for t in self._tabs],
+    def settings(self):
+        return json.loads(json.dumps({  # a copy, to compare with later
             "recap": self.show_recap,
             "notifications": self.notify_on, "sounds": self.sound_on, "update_check": self.update_on,
             "resume_sessions": self.resume_on,
             "favourites": self.favourites, "favourite_colours": self.fav_colors, "snippets": self.snippets,
             "new_tab_agent": self.default_agent,
-        }
+        }))
+
+    def sync_settings(self):
+        """Pick up settings changed in another window."""
+        if self.save_id or self.closing:
+            return  # our own change isn't saved yet
+        data = read_session()
+        if any(k in data and data[k] != v for k, v in self.known_settings.items()):
+            self.load_settings(data)
+            for t in self._tabs:
+                t.recap_row.set_visible(self.show_recap)
+            self.update_btn.set_visible(bool(self.update) and self.update_on)
+
+    def save(self):
+        self.save_id = 0
+        mine = self.settings()
+        changed = {k: v for k, v in mine.items() if v != self.known_settings[k]}
+        if not self.session_lock and not changed:
+            return False  # an extra window: its tabs aren't saved
+        lock = lock_file("save.lock", wait=True)  # one window at a time, e.g. when logout closes them all
+        # only what changed here, so another window's favourites and snippets aren't undone
+        data = {**mine, **read_session(), **changed}
+        if self.session_lock:
+            data.update(self.window_state())
         try:
-            os.makedirs(os.path.dirname(SESSION), exist_ok=True)
             tmp = SESSION + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(data, f, indent=1)
             os.replace(tmp, SESSION)
+            self.known_settings = mine
         except Exception:
             pass
+        if lock:
+            lock.close()
         return False
+
+    def window_state(self):
+        w, h = self.get_size()
+        return {
+            "size": [w, h], "scale": self.scale, "grid": self.grid_mode,
+            "current": self._tabs.index(self.cur) if self.cur in self._tabs else 0,
+            "tabs": [{"name": t.name, "color": t.color, "cwd": t.cwd(), "note": t.note, "grid": t.in_grid,
+                      "recap": {"prompt": t.last_prompt, "time": t.prompt_time}, "resume": t.resume_info()}
+                     for t in self._tabs],
+        }
 
     def save_soon(self):
         if not self.closing and not self.save_id:
@@ -2198,6 +2251,7 @@ class App(Gtk.Window):
     def on_focus_in(self):
         """Back at the window: every tab on screen counts as seen (in the grid, all its squares)."""
         self.set_urgency_hint(False)
+        self.sync_settings()
         for t in (self.grid_tabs() if self.grid_mode else [self.cur]):
             if t:
                 t.pinged.clear()

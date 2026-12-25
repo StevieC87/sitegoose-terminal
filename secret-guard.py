@@ -1,56 +1,24 @@
 #!/usr/bin/env python3
-"""Secret Guard: a Claude Code hook that keeps keys and passwords out of Claude's view.
+"""Secret Guard: a hook for Claude Code, Codex, Gemini CLI and opencode that keeps keys and passwords
+out of the AI's view. The first argument says which tool runs it (none: Claude Code).
 
-SessionStart: secret-looking env variables are unset for the commands Claude runs.
-PreToolUse:   reading .env files, private keys and login files is blocked.
+Session start: secret-looking env variables are unset for the commands the AI runs.
+Before a tool: reading .env files, private keys and login files is blocked, and so is committing a key.
+After a tool:  keys in its output are replaced by a tag before the AI sees them.
+Your message:  one with a key in it is stopped (opencode: sent without the key); send it again to send it anyway.
 Only acts inside SiteGoose Terminal, and only while Secret Guard is on (tab menu).
-It stops accidental leaks. It is not a sandbox: a script Claude runs can still read these files.
+It stops accidental leaks. It is not a sandbox: a script the AI runs can still read these files.
 """
 import fnmatch, glob, json, os, re, shlex, subprocess, sys, time
+
+from secret_scan import (SAMPLE, TAG, find, known_values, mark, marked, redact, scan_push, scan_staged, secret_vars)
 
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
                       "sitegoose-terminal", "guard.json")
 MARK = "# sitegoose secret guard"
 
-# ---- env variables ----
-SECRET_NAME = re.compile(
-    r"(^|_)(\w*KEY|\w*TOKEN|\w*SECRET|\w*PASSWORD|PASSWD|PASSPHRASE|PASS|PGPASSWORD|CREDENTIALS?|DSN)(_|$)"
-    r"|(^|_)(DATABASE|DB|REDIS|MONGO(DB)?|POSTGRES(QL)?|MYSQL|AMQP|RABBITMQ)_UR[IL]$", re.I)
-SECRET_VALUE = re.compile(
-    r"^[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]+@"  # a URL with a password in it
-    r"|^(sk-|sk_live_|sk_test_|rk_live_|whsec_|gh[pousr]_|github_pat_|glpat-|xox[abps]-|AKIA|AIza)\w", re.I)
-
-
-OWN = {"CLAUDE_CODE_MESSAGING_TOKEN"}  # Claude Code sets this itself, for its own commands
-
-
-def not_secret(name, value):
-    """A switch, a limit (MAX_TOKEN=4096) or the path of a key file isn't itself a secret."""
-    if re.fullmatch(r"true|false|yes|no|on|off", value, re.I):
-        return True
-    if value.isdigit():
-        return bool(re.search(r"(^|_)(MAX|MIN|NUM|LIMIT|COUNT|TTL|EXPIRY|EXPIRES|SIZE|LENGTH|TIMEOUT)(_|$)", name, re.I))
-    if value.startswith(("/", "~")):  # base64 keys can start with / too, so it has to look like a real path
-        return bool(re.search(r"_(PATH|FILE|DIR)$|^GOOGLE_APPLICATION_CREDENTIALS$", name, re.I)
-                    or os.path.exists(os.path.expanduser(value)))
-    return False
-
-
-def secret_vars(env, keep=()):
-    out = []
-    for name, value in env.items():
-        if name in keep or name in OWN or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            continue
-        if SECRET_VALUE.search(value):
-            out.append(name)
-        elif SECRET_NAME.search(name) and value and not not_secret(name, value):
-            out.append(name)
-    return sorted(out)
-
-
 # ---- secret files ----
 HOME = os.path.expanduser("~")
-SAMPLE = re.compile(r"\.(example|sample|template|dist|defaults?)$|\.(example|sample|template)\.", re.I)
 SECRET_FILES = ("*.env", ".env.*", "*.env.local", "*.env.production", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx",
                 "*.jks", "*.keystore", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", ".pgpass", ".pypirc",
                 ".git-credentials", ".bash_history", ".zsh_history", ".psql_history", ".mysql_history", ".credentials.json", "credentials.json", "service-account*.json")
@@ -421,7 +389,77 @@ def check_command(cmd, cwd, depth=0):
     return None
 
 
+def check_git(cmd, cwd):
+    """The keys a git commit or push in this command would put into the repo: ["file:line: kind"]."""
+    if not re.search(r"\bgit\b[^\n]*\b(commit|push)\b", cmd):
+        return []
+    try:
+        segs = segments(HEREDOC.sub(r"\3\n", cmd))
+    except ValueError:
+        segs = [s.split() for s in re.split(r"[;|&\n]+", cmd) if s.strip()]
+    found, added = [], False
+    for words in segs:
+        while words and (words[0] in WRAPPERS or re.match(r"[A-Za-z_]\w*=|\d+[smh]?$", words[0])):
+            words = words[1:]
+        if words[:1] == ["cd"] and len(words) > 1:
+            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(words[1])))
+        if not words or os.path.basename(words[0]) != "git":
+            continue
+        where, args = cwd, words[1:]
+        while args and args[0].startswith("-"):  # git -C folder -c name=value …
+            if args[0] == "-C" and len(args) > 1:
+                where = os.path.normpath(os.path.join(where, os.path.expanduser(args[1])))
+            args = args[2:] if args[0] in ("-C", "-c") else args[1:]
+        try:
+            if args[:1] == ["add"]:
+                added = True  # not staged yet while we look, so look at every change
+            elif args[:1] == ["commit"]:
+                # commit -a, or commit file.py: takes changes that aren't staged
+                paths = any(re.match(r"-[a-zA-Z]*a|--all|--include|--only|--$", a)
+                            or os.path.exists(os.path.join(where, a)) for a in args[1:])
+                found += scan_staged(where, added or paths)
+            elif args[:1] == ["push"]:
+                found += scan_push(where)
+        except (subprocess.SubprocessError, OSError):
+            pass  # not a repo, or too big to check in time: not a reason to stop work
+    return list(dict.fromkeys(found))
+
+
+# each tool's own names for running a command, reading, searching and writing
+TOOLS = {"run_shell_command": "Bash", "bash": "Bash", "shell": "Bash", "read_file": "Read", "read": "Read",
+         "grep_search": "Grep", "search_file_content": "Grep", "grep": "Grep", "write_file": "Write", "replace": "Write",
+         "write": "Write", "edit": "Write", "patch": "Write", "apply_patch": "Write", "Edit": "Write",
+         "MultiEdit": "Write", "NotebookEdit": "Write"}
+
+
+def same_names(tool, args, cwd):
+    """A tool call in Claude Code's terms: (tool, arguments, folder)."""
+    cwd = os.path.normpath(os.path.join(cwd, str((tool == "run_shell_command" and args.get("dir_path")) or args.get("workdir") or "")))
+    kind = TOOLS.get(tool, tool)
+    if kind == "Read" and "file_path" not in args:
+        args = {"file_path": args.get("filePath") or args.get("path") or args.get("absolute_path")}
+    elif kind == "Grep" and tool != "Grep":
+        args = {"path": args.get("dir_path") or args.get("path"), "glob": args.get("include_pattern") or args.get("include"),
+                "output_mode": "files_with_matches" if args.get("names_only") else "content"}
+    return kind, args, cwd
+
+
+def strings(value):
+    """Every text in a tool's arguments or result."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (list, dict)):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from strings(v)
+
+
 def check_tool(tool, args, cwd):
+    if tool == "read_many_files":
+        inc = args.get("include") or args.get("paths") or []
+        return next((h for h in (secret_in(str(p), cwd) for p in (inc if isinstance(inc, list) else [inc])) if h), None)
+    if re.match(r"mcp_", tool or "") and not re.search(r"write|edit|create|delete|move|save|update", tool, re.I):
+        paths = [v for k, v in args.items() if re.fullmatch(r"(file_?)?(path|name)s?|files?", k, re.I)]
+        return next((h for h in (secret_path(p, cwd) for p in strings(paths) if len(p) < 1000 and "\n" not in p) if h), None)
     if tool in ("Bash", "Monitor"):
         return check_command(str(args.get("command") or ""), cwd)
     if tool == "Read":
@@ -463,9 +501,9 @@ def config():
         return True, []
 
 
-def session_start(on, keep):
+def session_start(agent, on, keep):
     names = secret_vars(os.environ, keep) if on else []
-    path = os.environ.get("CLAUDE_ENV_FILE")
+    path = os.environ.get("CLAUDE_ENV_FILE") if agent == "claude" else None  # the others: see before_tool()
     if path:
         try:
             with open(path) as f:
@@ -477,34 +515,152 @@ def session_start(on, keep):
         with open(path, "w") as f:
             f.write("".join(l + "\n" for l in lines))
     # names only, for the tab menu
-    with open(os.path.join(os.environ["SITEGOOSE_TAB_DIR"], os.environ["SITEGOOSE_TAB_ID"] + ".hidden"), "w") as f:
+    with open(tab_file() + ".hidden", "w") as f:
         f.write("\n".join(names))
+    if agent == "opencode":  # its plugin empties them
+        say(hide=names)
 
 
-def main():
-    if not (os.environ.get("SITEGOOSE_TAB_ID") and os.environ.get("SITEGOOSE_TAB_DIR")):
-        return
-    ev = json.load(sys.stdin)
-    on, keep = config()
-    if ev.get("hook_event_name") == "SessionStart":
-        return session_start(on, keep)
-    if not on or ev.get("hook_event_name") != "PreToolUse":
-        return
+def tab_file():
+    return os.path.join(os.environ["SITEGOOSE_TAB_DIR"], os.environ["SITEGOOSE_TAB_ID"])
+
+
+def say(**d):
+    print(json.dumps(d))
+
+
+def before_tool(agent, ev, keep):
+    raw = ev.get("tool_input") or {}
+    cwd = ev.get("cwd") or os.getcwd()
+    why = None
     try:
-        hit = check_tool(ev.get("tool_name"), ev.get("tool_input") or {}, ev.get("cwd") or os.getcwd())
+        tool, args, cwd = same_names(ev.get("tool_name"), raw, cwd)
+        if tool == "Write":
+            new = [v for k, v in args.items() if k not in ("old_string", "oldString")]
+            if agent == "codex":  # a patch: only its new lines
+                new = ["\n".join(l for l in t.split("\n") if l.startswith("+")) for t in strings(new)]
+            if any(TAG.search(t) for t in strings(new)):
+                why = "Secret Guard (SiteGoose Terminal) blocked this: the text has Secret Guard's tag where the file has " \
+                      "a real key, so writing it would destroy the key. Change only the other lines, or ask the user."
+        else:
+            hit = check_tool(tool, args, cwd)
+            if hit:
+                why = blocked(hit)
+            elif tool == "Bash":
+                keys = check_git(str(args.get("command") or ""), cwd)
+                if keys:
+                    why = "Secret Guard (SiteGoose Terminal) blocked this: it would commit or push what looks like keys or " \
+                          "passwords: " + "; ".join(keys[:10]) + ". Take them out first, e.g. read them from an env variable. " \
+                          "If they aren't real, ask the user to run the git command themselves."
     except Exception as e:  # a check that broke isn't a pass
-        hit = f"something it couldn't check ({type(e).__name__})"
-    if not hit:
-        return
+        why = blocked(f"something it couldn't check ({type(e).__name__})")
+    if why:
+        if agent == "gemini":
+            return say(decision="deny", reason=why)
+        return say(hookSpecificOutput={"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                       "permissionDecisionReason": why})
+    if tool == "Bash" and agent in ("codex", "gemini"):
+        # these have no env file for a session, so each command starts by dropping the variables
+        names = secret_vars(os.environ, keep)
+        if names and args.get("command"):
+            # Codex can't read a plain "unset" when it checks your rules, and would skip them; "builtin unset" it can
+            drop = ("builtin " if agent == "codex" else "") + "unset " + " ".join(names)
+            new = {**raw, "command": f"{drop}; {args['command']}"}
+            if agent == "gemini":
+                say(hookSpecificOutput={"hookEventName": "BeforeTool", "tool_input": new})
+            else:
+                say(hookSpecificOutput={"hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": new})
+
+
+def blocked(hit):
     names = variable_names(hit)
     why = f"Secret Guard (SiteGoose Terminal) blocked this: it would show {hit}, which can hold keys or passwords. " \
           "Don't look for another way to read it."
     if names:
         why += " Its variables, values hidden: " + ", ".join(names) + "."
-    why += " If this only searches a folder, leave that file out of the search." \
-           " If the contents are really needed, ask the user: they can turn Secret Guard off in the tab's menu."
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                             "permissionDecisionReason": why}}))
+    return why + " If this only searches a folder, leave that file out of the search." \
+        " If the contents are really needed, ask the user: they can turn Secret Guard off in the tab's menu."
+
+
+NOTE = "Secret Guard (SiteGoose Terminal) replaced {} in this output with a tag. The real value is still in place: " \
+       "don't write the tag into a file, and don't look for another way to read it."
+
+
+def after_tool(agent, ev, keep):
+    known = known_values(os.environ, ev.get("cwd"), keep)
+    kinds = []
+
+    def clean(v):
+        if isinstance(v, str):
+            text, found = redact(v, known)
+            kinds.extend(found)
+            return text
+        if isinstance(v, dict):
+            picture = v.get("type") in ("image", "audio", "base64") or "base64" in v  # changing its data would break it
+            return {k: x if picture and k in ("base64", "data") else clean(x) for k, x in v.items()}
+        return [clean(x) for x in v] if isinstance(v, list) else v
+
+    out = ev.get("tool_response")
+    if agent == "gemini" and isinstance(out, dict):
+        out = out.get("llmContent")  # what the model gets; the rest is for the screen
+    out = clean(out)
+    if not kinds:
+        return
+    note = NOTE.format(", ".join(dict.fromkeys(kinds)))
+    if agent == "claude":
+        return say(hookSpecificOutput={"hookEventName": "PostToolUse", "updatedToolOutput": out, "additionalContext": note})
+    if isinstance(out, dict) and isinstance(out.get("text"), str):
+        out = out["text"]
+    text = (out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)) + "\n\n" + note
+    say(decision="deny" if agent == "gemini" else "block", reason=text)
+
+
+def prompt(agent, ev, keep):
+    text = str(ev.get("prompt") or "")
+    hits = find(text, known_values(os.environ, ev.get("cwd"), keep))
+    f = tab_file()
+    new = [(s, e, k) for s, e, k in hits if not marked(f + ".allowed", [text[s:e]])]
+    if not new:
+        return
+    values = [text[s:e] for s, e, _ in new]
+    if marked(f + ".asked", values, within=600):  # you saw the warning and sent it again
+        return mark(f + ".allowed", values)
+    mark(f + ".asked", values)
+    kinds = ", ".join(dict.fromkeys(k for _, _, k in new))
+    if agent == "opencode":  # it can't say why a message was stopped, so its plugin sends it without the key
+        for s, e, k in reversed(new):
+            text = text[:s] + f"[{k} left out by Secret Guard; send the message again to include it]" + text[e:]
+        return say(prompt=text)
+    say(decision="deny" if agent == "gemini" else "block",
+        reason=f"Secret Guard stopped this message: it has what looks like a key or password in it ({kinds}), and it would "
+               "go to the AI provider. Nothing was sent. Take it out, or send the same message again to send it anyway.")
+    sys.stdout.flush()
+    if agent == "claude":  # the status hook runs beside this one and says "working"; nothing is, and no Stop will follow
+        time.sleep(0.4)
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+
+
+EVENTS = {"BeforeTool": "PreToolUse", "AfterTool": "PostToolUse", "BeforeAgent": "UserPromptSubmit"}  # Gemini's names
+
+
+def main():
+    if not (os.environ.get("SITEGOOSE_TAB_ID") and os.environ.get("SITEGOOSE_TAB_DIR")):
+        return
+    agent = sys.argv[1] if len(sys.argv) > 1 else "claude"
+    ev = json.load(sys.stdin)
+    on, keep = config()
+    event = EVENTS.get(ev.get("hook_event_name"), ev.get("hook_event_name"))
+    if event == "SessionStart":
+        return session_start(agent, on, keep)
+    if on and event == "PreToolUse":
+        before_tool(agent, ev, keep)
+    elif on and event == "PostToolUse":
+        after_tool(agent, ev, keep)
+    elif on and event == "UserPromptSubmit":
+        prompt(agent, ev, keep)
 
 
 if __name__ == "__main__":

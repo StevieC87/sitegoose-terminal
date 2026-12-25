@@ -3,6 +3,19 @@
 The app checks this project's GitHub releases once a day and shows an **Update** button when a newer
 version is out. Each release's notes are its section below.
 
+## 1.5 (25 December 2026)
+
+- **Secret Guard works in Codex, Gemini CLI and opencode too**, not only Claude Code. Codex asks you to trust new hooks
+  first: start it, type `/hooks` and trust the secret-guard ones. For opencode, run `python3 install-hooks.py --opencode`.
+- **Keys are taken out of what the AI reads.** A command that prints an API key, a token or a value from your `.env`
+  shows the AI a tag instead.
+- **Pasting a key into an AI session asks first.** Leave it out, save it in your keyring, or paste it anyway. Messages
+  with a key in them are stopped until you send them again.
+- **Commits and pushes are checked for keys** when the AI makes them. The tab ▾ menu adds the same check to a repo's git
+  hooks for your own.
+- **Keys on screen are covered**, for screenshots and screen sharing. Turn it off in the tab ▾ menu.
+- **Keep keys in your keyring.** `sitegoose-key run NAME -- command` gives a command a key without showing it to the AI.
+
 ## 1.4 (22 December 2026)
 
 - **Secret Guard keeps your keys out of Claude's view.** In SiteGoose Terminal tabs, env variables that look like

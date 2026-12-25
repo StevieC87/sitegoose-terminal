@@ -9,12 +9,14 @@ bar along the bottom of the tab. Tabs, names, colours, folders, grid and zoom ar
 saved to ~/.config/sitegoose-terminal/session.json. A window opened while another is running starts
 fresh with one tab; only the first window's tabs are saved.
 """
-import fcntl, glob, json, math, os, re, shlex, shutil, signal, stat, threading, time, urllib.parse, urllib.request, uuid
+import fcntl, glob, json, math, os, re, shlex, shutil, signal, stat, subprocess, threading, time, unicodedata, \
+    urllib.parse, urllib.request, uuid
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Vte", "2.91")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gtk, Vte, GLib, Gdk, GdkPixbuf, Gio, Pango
+import secret_scan, sitegoose_keys
 
 # private per-user folder; without XDG_RUNTIME_DIR, a per-uid one in /tmp (checked in status_dir())
 STATUS_DIR = (os.path.join(os.environ["XDG_RUNTIME_DIR"], "sitegoose-terminal") if os.environ.get("XDG_RUNTIME_DIR")
@@ -97,6 +99,7 @@ scrollbar slider {{ background: #3a3c41; min-width: 6px; border-radius: 3px; }}
 .ct-edit {{ background: #2b2d31; color: #fff; border: none; box-shadow: none;
   min-height: 0; padding: 2px 6px; border-radius: 4px; }}
 
+.ct-mask {{ background: #3a3c41; border-radius: 3px; }}
 .ct-recap {{ background: #18191c; border-bottom: 1px solid #26282c; min-height: 26px; }}
 .ct-recap label {{ color: #9a9da3; font-size: 11px; }}
 .ct-find {{ background: #18191c; border-bottom: 1px solid #26282c; padding: 3px 0; }}
@@ -144,7 +147,7 @@ INHERITED = {"CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # this copy's version; a GitHub release tagged higher (v1.2…) shows the Update button. Bump it,
 # add the CHANGELOG.md entry and publish the release together (README, "Releasing").
-VERSION = "1.4"
+VERSION = "1.5"
 REPO = "StevieC87/sitegoose-terminal"
 UPDATE_EVERY_S = 86400  # once a day, and 15 s after start
 # what the terminal sends a program on its own: focus in / out, and mouse clicks and wheel (SGR or X10)
@@ -400,15 +403,77 @@ def paste_paths(term, uris):
         term.grab_focus()
 
 
-def paste_clipboard(term):
+def paste_clipboard(tab):
     """Paste into the terminal: copied files as their paths, a screenshot as Ctrl+V for Claude/Codex."""
-    clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    term, clip = tab.term, Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
     if clip.wait_is_uris_available():  # files copied in Files: paste their paths
         paste_paths(term, clip.wait_for_uris())
     elif clip.wait_is_image_available() and not clip.wait_is_text_available():
         term.feed_child(b"\x16")  # a screenshot: send Ctrl+V so Claude/Codex reads the image itself
     else:
-        term.paste_clipboard()
+        text = clip.wait_for_text()
+        if text and not tab.paste_has_key(text):
+            term.paste_clipboard()
+
+
+GIT_MARK = "# sitegoose secret guard"
+
+
+def git_hooks(cwd):
+    """(hooks folder, why it can't be used) of the repo this folder is in; (None, None) outside a repo."""
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel", "--git-path", "hooks", "--git-common-dir"],
+                             cwd=cwd, capture_output=True, text=True, timeout=2).stdout.splitlines()
+        if len(out) != 3:
+            return None, None
+        hooks, common = (os.path.realpath(os.path.join(cwd, p)) for p in out[1:])
+        ok = hooks.startswith(common + "/")
+        return hooks, None if ok else "This repo's hooks are in a folder of its own (e.g. husky), so add the check there yourself"
+    except Exception:
+        return None, None
+
+
+def git_check_on(hooks):
+    try:
+        with open(os.path.join(hooks, "pre-commit")) as f:
+            return GIT_MARK in f.read()
+    except Exception:
+        return False
+
+
+def set_git_check(hooks, on):
+    """Add our line to this repo's pre-commit and pre-push hooks, or take it out; the rest of them stays."""
+    os.makedirs(hooks, exist_ok=True)
+    scan = shlex.quote(os.path.join(HERE, "secret_scan.py"))
+    commit = f"if [ -f {scan} ]; then python3 {scan} --staged || exit 1; fi  {GIT_MARK}"
+    # git's list of what's pushed comes on stdin, once: keep it in a file, so the rest of the hook gets it too
+    push = (f'if [ -f {scan} ] && sg=$(mktemp); then cat > "$sg"; python3 {scan} --push < "$sg" || {{ rm -f "$sg"; exit 1; }}; '
+            f'exec < "$sg"; rm -f "$sg"; fi  {GIT_MARK}')
+    new = {}
+    for name, line in (("pre-commit", commit), ("pre-push", push)):  # check both before changing either
+        path, lines = os.path.join(hooks, name), []
+        if os.path.exists(path):
+            with open(path) as f:
+                before = f.read().splitlines()
+            lines = [l for l in before if GIT_MARK not in l]
+            if not on and lines == before:
+                continue  # nothing of ours in it
+        if on:
+            if os.path.islink(path):
+                raise ValueError(f"{path} is a link to another file, which may be shared, so add the check there yourself")
+            if lines and not re.match(r"#!.*\b(ba|da|z)?sh\b", lines[0]):
+                raise ValueError(f"{path} isn't a shell script, so the check can't be added to it")
+            lines = [lines[0] if lines else "#!/bin/sh", line, *lines[1:]]
+        elif not any(l.strip() for l in lines[1:]):
+            lines = []  # only our line was in it
+        new[path] = lines
+    for path, lines in new.items():
+        if lines:
+            with open(path, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            os.chmod(path, 0o755)
+        elif os.path.exists(path):
+            os.unlink(path)
 
 
 class Tab(Gtk.Box):
@@ -461,6 +526,12 @@ class Tab(Gtk.Box):
         self.term.connect("focus-in-event", lambda *_: self.app.select(self, focus=False))
         self.term.connect("commit", self.on_input)
         self.term.connect("contents-changed", self.on_output)
+        self.masks, self.mask_queued = [], False  # covers over keys on screen: [(x, y, width, height)]
+        self.mask_layer = Gtk.Fixed()
+        self.term.connect("contents-changed", self.masks_soon)
+        self.term.connect("size-allocate", self.masks_soon)
+        self.term.connect("char-size-changed", self.masks_soon)
+        self.term.get_vadjustment().connect("value-changed", self.masks_soon)
         # Ctrl+click opens links, files and folders (plain click still selects text)
         self.term.set_allow_hyperlink(True)  # links programs mark themselves (OSC 8), e.g. Claude Code
         for pattern in LINK_PATTERNS:
@@ -513,7 +584,11 @@ class Tab(Gtk.Box):
         self.note_entry.show()
         self.recap_row.set_no_show_all(True)  # the row itself follows the "Show recap line" setting
         body = Gtk.Box()
-        body.pack_start(self.term, True, True, 0)
+        over = Gtk.Overlay()  # the covers lie on top of the terminal; clicks go through them
+        over.add(self.term)
+        over.add_overlay(self.mask_layer)
+        over.set_overlay_pass_through(self.mask_layer, True)
+        body.pack_start(over, True, True, 0)
         body.pack_start(sb, False, False, 0)
         # find bar (Ctrl+Shift+F): Enter / Shift+Enter for next / previous, Esc closes
         self.find_entry = Gtk.SearchEntry(width_chars=28, placeholder_text="Find in this tab")
@@ -642,6 +717,9 @@ class Tab(Gtk.Box):
         if ev.button == 3 and ev.type == Gdk.EventType.BUTTON_PRESS:
             self.term_rpress = True  # menu opens on release, so right-drag can move the window
             return True
+        if ev.button == 2 and ev.type == Gdk.EventType.BUTTON_PRESS:  # pastes the selected text; a key in it is asked about
+            text = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY).wait_for_text()
+            return bool(text) and self.paste_has_key(text)
         if ev.button != 1 or not (ev.state & Gdk.ModifierType.CONTROL_MASK):
             return False
         link = term.hyperlink_check_event(ev)
@@ -658,7 +736,7 @@ class Tab(Gtk.Box):
         self.term_rpress = False
         menu = Gtk.Menu()
         for label, fn, ok in (("Copy", lambda: term.copy_clipboard_format(Vte.Format.TEXT), term.get_has_selection()),
-                              ("Paste", lambda: paste_clipboard(term), True),
+                              ("Paste", lambda: paste_clipboard(self), True),
                               ("Select all", term.select_all, True)):
             item = Gtk.MenuItem(label=label, sensitive=ok)
             item.connect("activate", lambda _, fn=fn: (fn(), term.grab_focus()))
@@ -667,6 +745,96 @@ class Tab(Gtk.Box):
         menu.attach_to_widget(term, None)
         menu.popup_at_pointer(ev)
         return True
+
+    def paste_has_key(self, text):
+        """Text about to be pasted: if it has a key in it and an AI tool is running here, ask what to do.
+        True if that was dealt with here, so the caller must not paste."""
+        if not read_guard()[0] or self.running() not in [name for name, _ in AGENTS]:
+            return False
+        hits = [h for h in secret_scan.find(text)
+                if not secret_scan.marked(self.status_file + ".allowed", [text[h[0]:h[1]]])]
+        if not hits:
+            return False
+        what = self.running()
+        kinds = ", ".join(dict.fromkeys(k for _, _, k in hits))
+        dlg = Gtk.MessageDialog(transient_for=self.app, modal=True, message_type=Gtk.MessageType.WARNING,
+                                buttons=Gtk.ButtonsType.NONE, text=f"This looks like it has a key in it ({kinds}).")
+        dlg.format_secondary_text(f"What you paste into {what} is sent to its AI provider.")
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Paste anyway", Gtk.ResponseType.YES)
+        if len(hits) == 1 and sitegoose_keys.available():
+            b = dlg.add_button("Save in keyring…", Gtk.ResponseType.APPLY)
+            b.set_tooltip_text("Saves the key under a name, and pastes how to use it instead of the key")
+        dlg.add_button("Paste without the key" + ("s" if len(hits) > 1 else ""), Gtk.ResponseType.ACCEPT)
+        dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+        answer = dlg.run()
+        dlg.destroy()
+        start, end, _ = hits[0]
+        if answer == Gtk.ResponseType.YES:
+            secret_scan.mark(self.status_file + ".allowed", [text[s:e] for s, e, _ in hits])
+            self.term.paste_text(text)
+        elif answer == Gtk.ResponseType.ACCEPT:
+            for s, e, kind in reversed(hits):
+                text = text[:s] + f"[{kind} left out]" + text[e:]
+            self.term.paste_text(text)
+        elif answer == Gtk.ResponseType.APPLY:
+            name = self.app.save_key(text[start:end])
+            if name:
+                self.term.paste_text(text[:start] + f"[key saved as {name}; to use it, run: sitegoose-key run {name} -- "
+                                     f"your-command, which gets it as ${name}]" + text[end:])
+        self.term.grab_focus()
+        return True
+
+    def find_masks(self, top, rows, cols):
+        """Where the keys on screen are: [(row, column, cells)]. A long line carries on in the next row."""
+        text = self.term.get_text_range_format(Vte.Format.TEXT, top, 0, top + rows, cols)[0] or ""
+        hits = secret_scan.find(text)
+        out, row, col, i = [], 0, 0, 0
+        for start, end, _ in hits:
+            while i < end:
+                c = text[i]
+                if c == "\n":
+                    row, col = row + 1, 0
+                else:
+                    w = 0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+                    if col + w > cols:
+                        row, col = row + 1, 0
+                    if i >= start and w:
+                        if out and out[-1][0] == row and out[-1][1] + out[-1][2] == col:
+                            out[-1] = (row, out[-1][1], out[-1][2] + w)
+                        else:
+                            out.append((row, col, w))
+                    col += w
+                i += 1
+        return out
+
+    def masks_soon(self, *_):
+        """Look for keys on screen before the next redraw (once, however much has changed)."""
+        if not self.mask_queued:
+            self.mask_queued = True
+            GLib.idle_add(self.place_masks, priority=GLib.PRIORITY_HIGH_IDLE)
+
+    def place_masks(self):
+        """Cover keys on screen, for screenshots and screen sharing. Only the picture: copying gives the real text."""
+        self.mask_queued = False
+        term, masks = self.term, []
+        top = term.get_vadjustment().get_value()
+        if self.app.mask_on:
+            masks = self.find_masks(int(top), term.get_row_count(), term.get_column_count())
+        pad = term.get_style_context().get_padding(term.get_state_flags())
+        w, h = term.get_char_width(), term.get_char_height()
+        want = [(pad.left + col * w, round(pad.top + (row - top % 1) * h), n * w, h) for row, col, n in masks]
+        if want == self.masks:
+            return False
+        self.masks = want
+        for child in self.mask_layer.get_children():
+            child.destroy()
+        for x, y, width, height in want:
+            cover = Gtk.Box(visible=True)
+            cover.set_size_request(width, height)
+            cover.get_style_context().add_class("ct-mask")
+            self.mask_layer.put(cover, x, y)
+        return False
 
     def wrapped_paths(self, term, ev):
         """Paths under the click that the program broke onto the next line itself (Claude Code puts a
@@ -817,7 +985,7 @@ class Tab(Gtk.Box):
                         self.app.update_btn.set_visible(bool(self.app.update) and self.app.update_on)))
             menu.append(chk)
         guard_on, keep = read_guard()
-        guard = Gtk.CheckMenuItem(label="Secret Guard: hide keys and .env files from Claude")
+        guard = Gtk.CheckMenuItem(label="Secret Guard: hide keys and .env files from AI tools")
         guard.set_active(guard_on)
         guard.connect("toggled", lambda c: write_guard(c.get_active(), read_guard()[1]))
         menu.append(guard)
@@ -830,7 +998,24 @@ class Tab(Gtk.Box):
                 chk.set_active(name in keep)
                 chk.connect("toggled", lambda c, n=name: self.set_seen(n, c.get_active()))
                 seen.append(chk)
-            add("Variables Claude may see (from its next session)", lambda: None).set_submenu(seen)
+            add("Variables AI tools may see (from their next session)", lambda: None).set_submenu(seen)
+        mask = Gtk.CheckMenuItem(label="Cover keys on screen")
+        mask.set_active(self.app.mask_on)
+        mask.set_tooltip_text("Hides them in screenshots and screen sharing. Copying still gives the real text")
+        mask.connect("toggled", lambda c: self.app.set_mask(c.get_active()))
+        menu.append(mask)
+        hooks, problem = git_hooks(self.cwd() or "/")
+        check = Gtk.CheckMenuItem(label="Check this repo's commits and pushes for keys")
+        check.set_active(bool(hooks) and git_check_on(hooks))
+        check.set_sensitive(bool(hooks) and not problem)
+        check.set_tooltip_text(problem or ("Adds a check to this repo's git hooks, for your own commits too"
+                                           if hooks else "This tab isn't in a git repo"))
+        check.connect("toggled", lambda c: self.app.set_git_check(hooks, c.get_active()))
+        menu.append(check)
+        keys = add("Keys in your keyring…", self.app.show_keys)
+        if not sitegoose_keys.available():
+            keys.set_sensitive(False)
+            keys.set_tooltip_text("Needs the keyring library: sudo apt install gir1.2-secret-1")
         if self.app.update:
             add(f"Update to {self.app.update[0].lstrip('v')} (what's new)…", self.app.show_update)
         menu.append(Gtk.SeparatorMenuItem())
@@ -843,7 +1028,7 @@ class Tab(Gtk.Box):
             menu.popup_at_widget(self.more, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
 
     def hidden_vars(self):
-        """Names of the env variables Secret Guard hid from this tab's Claude session."""
+        """Names of the env variables Secret Guard hid from this tab's AI session."""
         try:
             with open(self.status_file + ".hidden") as f:
                 return f.read().split()
@@ -1026,7 +1211,7 @@ class Tab(Gtk.Box):
                 return False
             self.prompt_mtime = st.st_mtime_ns
             with open(self.status_file + ".prompt") as f:
-                text = f.read(400).strip()
+                text = secret_scan.redact(f.read(400).strip())[0]  # it's shown, and saved in session.json
             if text:
                 self.last_prompt, self.prompt_time = text, st.st_mtime
                 return True
@@ -1190,7 +1375,7 @@ class Tab(Gtk.Box):
 
     def kill(self):
         for path in [self.status_file] + [self.status_file + x for x in
-                                          (".session", ".prompt", ".error", ".agent", ".wait", ".hidden")]:
+                                          (".session", ".prompt", ".error", ".agent", ".wait", ".hidden", ".allowed", ".asked")]:
             try:
                 os.unlink(path)
             except Exception:
@@ -1336,6 +1521,7 @@ class App(Gtk.Window):
         self.agents = installed_agents()
         self.show_recap = True  # the one-line recap above each terminal
         self.notify_on = self.sound_on = True  # pop-ups and sounds when a tab needs you or is done
+        self.mask_on = True  # cover keys on screen
         self.resume_on = True  # reopen each tab's Claude / Codex conversation on restart
         self.update_on = True  # ask GitHub once a day whether a newer version is out
         self.update = None  # (tag, notes, page) of a newer release, once one is found
@@ -1568,6 +1754,7 @@ class App(Gtk.Window):
     def load_settings(self, data):
         """The settings all windows share: favourites, snippets, switches."""
         self.resume_on = data.get("resume_sessions", True) is not False
+        self.mask_on = data.get("cover_keys", True) is not False
         favs = data.get("favourites")
         self.favourites = [f for f in favs if isinstance(f, str)][:50] if isinstance(favs, list) else []
         cols = data.get("favourite_colours")
@@ -1590,7 +1777,7 @@ class App(Gtk.Window):
         return json.loads(json.dumps({  # a copy, to compare with later
             "recap": self.show_recap,
             "notifications": self.notify_on, "sounds": self.sound_on, "update_check": self.update_on,
-            "resume_sessions": self.resume_on,
+            "resume_sessions": self.resume_on, "cover_keys": self.mask_on,
             "favourites": self.favourites, "favourite_colours": self.fav_colors, "snippets": self.snippets,
             "new_tab_agent": self.default_agent,
         }))
@@ -1980,8 +2167,115 @@ class App(Gtk.Window):
 
     def paste_snippet(self, s):
         if self.cur:
-            self.cur.term.paste_text(s["text"])
+            if not self.cur.paste_has_key(s["text"]):
+                self.cur.term.paste_text(s["text"])
             self.cur.term.grab_focus()
+
+    def set_mask(self, on):
+        self.mask_on = on
+        for t in self._tabs:
+            t.masks_soon()
+        self.save_soon()
+
+    def set_git_check(self, hooks, on):
+        try:
+            set_git_check(hooks, on)
+        except Exception as e:
+            self.tell("Couldn't change this repo's git hooks.", str(e))
+
+    def tell(self, title, detail):
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                buttons=Gtk.ButtonsType.OK, text=title)
+        dlg.format_secondary_text(detail)
+        dlg.run()
+        dlg.destroy()
+
+    def save_key(self, value=None):
+        """Ask for a name (and the key, if not given) and save it in the keyring. The name, or None."""
+        dlg = Gtk.Dialog(title="Save a key in your keyring", transient_for=self, modal=True)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Save", Gtk.ResponseType.ACCEPT)
+        dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+        dlg.set_default_size(420, -1)
+        box = dlg.get_content_area()
+        box.set_spacing(6)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{side}")(12)
+        name = Gtk.Entry(placeholder_text="Name, e.g. STRIPE_KEY", activates_default=True)
+        secret = Gtk.Entry(placeholder_text="The key", visibility=False, activates_default=True,
+                           input_purpose=Gtk.InputPurpose.PASSWORD)
+        hint = Gtk.Label(label="The name is also the env variable commands get it as.", xalign=0, wrap=True)
+        for w in [name] + ([] if value else [secret]) + [hint]:
+            box.pack_start(w, False, False, 0)
+        dlg.show_all()
+        saved = None
+        while dlg.run() == Gtk.ResponseType.ACCEPT:
+            n, v = name.get_text().strip(), value or secret.get_text().strip()
+            if not n or not v:
+                continue
+            try:
+                if n in sitegoose_keys.names() and not self.confirm(f"{n} is already in your keyring.",
+                                                                    "Saving replaces the key it has now.", "Replace"):
+                    continue
+                sitegoose_keys.save(n, v)
+                saved = n
+                break
+            except Exception as e:
+                hint.set_text(f"Not saved: {e}")
+        dlg.destroy()
+        return saved
+
+    def show_keys(self):
+        """The keys saved in the keyring (names only): add, remove, and how to use them."""
+        dlg = Gtk.Dialog(title="Keys in your keyring", transient_for=self, modal=True)
+        dlg.add_button("Add key…", Gtk.ResponseType.APPLY)
+        dlg.add_button("Close", Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(460, -1)
+        box = dlg.get_content_area()
+        box.set_spacing(6)
+        for side in ("start", "end", "top", "bottom"):
+            getattr(box, f"set_margin_{side}")(12)
+        hint = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        hint.set_markup("Commands, and AI tools, can use these without seeing them:\n"
+                        "<tt>sitegoose-key run NAME -- your-command</tt>")
+        box.pack_start(hint, False, False, 0)
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.pack_start(rows, False, False, 6)
+
+        def fill():
+            for child in rows.get_children():
+                child.destroy()
+            try:
+                names, empty = sitegoose_keys.names(), "No keys saved yet"
+            except Exception as e:
+                names, empty = [], f"The keyring didn't answer: {e}"
+            for n in names:
+                row = Gtk.Box()
+                row.pack_start(Gtk.Label(label=n, xalign=0), True, True, 0)
+                b = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+                b.set_relief(Gtk.ReliefStyle.NONE)
+                b.set_tooltip_text("Remove from the keyring")
+                b.connect("clicked", lambda _, n=n: drop(n))
+                row.pack_start(b, False, False, 0)
+                rows.pack_start(row, False, False, 0)
+            if not names:
+                rows.pack_start(Gtk.Label(label=empty, xalign=0, wrap=True), False, False, 0)
+            rows.show_all()
+
+        def drop(n):
+            if self.confirm(f"Remove {n} from your keyring?", "This can't be undone.", "Remove"):
+                try:
+                    sitegoose_keys.remove(n)
+                except Exception as e:
+                    self.tell("Not removed.", str(e))
+                fill()
+
+        fill()
+        dlg.show_all()
+        while dlg.run() == Gtk.ResponseType.APPLY:
+            self.save_key()
+            fill()
+        dlg.destroy()
 
     def edit_snippet(self, s):
         """Add (s is None) or change a snippet: a title and the text to paste."""
@@ -2340,7 +2634,7 @@ class App(Gtk.Window):
             if k == Gdk.KEY_c and cur:
                 cur.term.copy_clipboard_format(Vte.Format.TEXT); return True
             if k == Gdk.KEY_v and cur:
-                paste_clipboard(cur.term); return True
+                paste_clipboard(cur); return True
             if k == Gdk.KEY_f and cur:
                 cur.open_find(); return True
             if k == Gdk.KEY_q:
@@ -2349,6 +2643,10 @@ class App(Gtk.Window):
                 self.move_by(cur, -1); return True
             if k == Gdk.KEY_Page_Down and cur:
                 self.move_by(cur, 1); return True
+        if mods == Gdk.ModifierType.SHIFT_MASK and k == Gdk.KEY_Insert and cur and cur.term.is_focus():
+            text = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY).wait_for_text()  # what VTE pastes on Shift+Insert
+            if text and cur.paste_has_key(text):
+                return True
         if mods == 0 and k == Gdk.KEY_F11:
             if self.get_window().get_state() & Gdk.WindowState.FULLSCREEN:
                 self.unfullscreen()
@@ -2360,7 +2658,7 @@ class App(Gtk.Window):
             cur.term.copy_clipboard_format(Vte.Format.TEXT)
             cur.term.unselect_all(); return True
         if mods == ctrl and k == Gdk.KEY_v and cur and cur.term.is_focus():
-            paste_clipboard(cur.term); return True
+            paste_clipboard(cur); return True
         if mods == ctrl and k == Gdk.KEY_w and cur:
             cur.request_close(); return True
         if mods == ctrl and k == Gdk.KEY_Tab:

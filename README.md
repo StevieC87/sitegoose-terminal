@@ -52,7 +52,7 @@ cd sitegoose-terminal
 ./install.sh
 ```
 
-`install.sh` adds **SiteGoose Terminal** to your app menu and connects Claude Code and Codex. It keeps your existing settings and backs them up first (`*.bak-sitegoose`). The hooks do nothing outside SiteGoose Terminal, so your other terminals are unaffected. Restart running Claude Code / Codex sessions afterwards.
+`install.sh` adds **SiteGoose Terminal** to your app menu and connects Claude Code, Codex, Gemini CLI and opencode. It keeps your existing settings and backs them up first (`*.bak-sitegoose`). The hooks do nothing outside SiteGoose Terminal, so your other terminals are unaffected. Restart running AI sessions afterwards.
 
 Optional: the free [JetBrains Mono](https://www.jetbrains.com/lp/mono/) font (`sudo apt install fonts-jetbrains-mono`). Without it, your system's monospace font is used.
 
@@ -63,16 +63,38 @@ To remove: `./uninstall.sh`
 ## Secret Guard
 
 AI tools read files and command output freely, and whatever they read is sent to the AI provider. In
-SiteGoose Terminal tabs, Secret Guard keeps the usual secrets out of Claude Code's view. It's on by default:
+SiteGoose Terminal tabs, Secret Guard keeps the usual secrets out of their view. It's on by default:
 
-- **Env variables** that look secret (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `DATABASE_URL`…) are unset for
-  the commands Claude runs. Claude itself and your own shell keep them. Need Claude to use one, such as `GH_TOKEN`?
-  Tick it in the tab ▾ menu → *Variables Claude may see*, then start a new Claude session.
-- **Secret files** can't be read: `.env` files, private keys, `~/.ssh`, `~/.aws` and other login files. Claude gets the
+- **Env variables** that look secret (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `DATABASE_URL`…) are hidden from
+  the commands the AI runs. The tool itself and your own shell keep them. Need the AI to use one, such as `GH_TOKEN`?
+  Tick it in the tab ▾ menu → *Variables AI tools may see*, then start a new session.
+- **Secret files** can't be read: `.env` files, private keys, `~/.ssh`, `~/.aws` and other login files. The AI gets the
   variable names in a `.env`, never the values. `.env.example` files stay readable.
+- **Keys in output** (API keys, tokens, private keys, passwords in URLs, and the values in your project's `.env`) are
+  replaced by a tag before the AI sees what a command printed or a file holds.
+- **Pasting a key** into an AI session asks first: leave the key out, save it in your keyring, or paste it anyway.
+  A message with a key in it is stopped too (opencode sends it without the key); send it again to send it anyway.
+- **Commits and pushes** the AI makes are checked for keys. For your own, tick ▾ → *Check this repo's commits and
+  pushes for keys* (once per repo; it adds a line to its git hooks).
+- **On screen**, keys are covered by a grey bar, for screenshots and screen sharing. Copying still gives the real text.
+- **Keys in your keyring:** save one with ▾ → *Keys in your keyring…* or `sitegoose-key add STRIPE_KEY`. Then you or
+  the AI can run `sitegoose-key run STRIPE_KEY -- your-command`: the command gets the key, the AI doesn't see it.
+  Needs `gir1.2-secret-1` (Ubuntu/Debian) or `libsecret` (Fedora, Arch).
 
-It stops accidental leaks; it is not a sandbox. A script Claude runs can still load your `.env` and print it, and a
-file you hand over yourself with `@.env` is sent. Claude Code only for now. Turn it off in any tab's ▾ menu.
+| | Files, env variables, output, messages, AI commits | Paste warning, covered keys, repo check |
+|---|---|---|
+| Claude Code, Codex, Gemini CLI, opencode | ✓ | ✓ |
+| Aider | no hooks to do it with | ✓ |
+
+**opencode** downloads a package the first time it loads any plugin, which can be slow or hang. So unless you already
+use plugins, its Secret Guard is off until you run `python3 install-hooks.py --opencode`.
+
+**Codex skips new hooks until you trust them:** after installing, start `codex`, type `/hooks` and trust the
+secret-guard ones.
+
+It stops accidental leaks; it is not a sandbox. It knows the common kinds of key, not every kind, and a script the AI
+runs can still read your `.env` and send it somewhere. A file you hand over yourself with `@.env` may be sent. Turn it
+off in any tab's ▾ menu.
 
 ## Updates
 
